@@ -77,10 +77,15 @@ pub struct Tracker {
 }
 
 impl Tracker {
-    pub fn new(max_states: usize, prior: PriorChoice) -> Tracker {
+    /// `replays`: total belief replays allowed per game when a sampled
+    /// belief loses every state (each replay re-runs the history from the
+    /// last exact checkpoint; 0 = go straight to constraint sampling).
+    pub fn new(max_states: usize, prior: PriorChoice, replays: u32) -> Tracker {
         let cfg = BeliefConfig {
             max_states: max_states.max(16),
             prior: prior.config(),
+            replay_attempts: replays.min(2),
+            max_total_replays: replays,
             ..BeliefConfig::default()
         };
         Tracker {
@@ -280,6 +285,16 @@ pub fn argmax(scores: &[f64]) -> usize {
     best
 }
 
+/// Belief bookkeeping counters for `AgentInfo::notes`: resampling events,
+/// successful / failed replays, constraint-sampling recoveries, peak |P|.
+pub fn belief_counters(b: &Belief) -> String {
+    let s = b.stats();
+    format!(
+        "resamples={} replays={}/{} recoveries={} peak={}",
+        s.resamples, s.replay_recoveries, s.failed_replays, s.constraint_recoveries, s.peak_len
+    )
+}
+
 /// Short belief description for `AgentInfo::notes`.
 pub fn status_str(s: BeliefStatus) -> &'static str {
     match s {
@@ -298,18 +313,26 @@ pub fn prior_kind_str(p: &PriorConfig) -> &'static str {
 }
 
 /// Win probability of a search score: [`score_to_win_prob_with_scale`] for
-/// ordinary scores; king-capture ("mate") scores map to `1 − 1e-4·d`
-/// (win in `d` plies) and `1e-4·d` (loss in `d` plies), so that among
-/// forced wins the fastest is preferred (no procrastination) and among
-/// forced losses the slowest.
+/// ordinary scores, clamped to `[1e-3, 1 − 1e-3]`; king-capture ("mate")
+/// scores map outside that range, to `1 − 1e-6·d` (win in `d` plies) and
+/// `1e-6·d` (loss in `d` plies). So a forced king capture beats any
+/// ordinary score, the fastest forced win is preferred (no
+/// procrastination) and among forced losses the slowest.
 #[inline]
 pub fn win_prob(cp: i32, scale: f64) -> f64 {
     match mate_distance(cp) {
-        Some(d) if cp > 0 => 1.0 - 1e-4 * d.min(100) as f64,
-        Some(d) => 1e-4 * d.min(100) as f64,
-        None => score_to_win_prob_with_scale(cp, scale),
+        Some(d) if cp > 0 => 1.0 - MATE_STEP * d.min(200) as f64,
+        Some(d) => MATE_STEP * d.min(200) as f64,
+        None => score_to_win_prob_with_scale(cp, scale).clamp(1e-3, 1.0 - 1e-3),
     }
 }
+
+/// Win-probability step per ply of king-capture distance in [`win_prob`].
+pub const MATE_STEP: f64 = 1e-6;
+
+/// [`win_prob`] of the score −(MATE − 1): our king is captured on the very
+/// next ply (i.e. it is capturable right after our move).
+pub const KC_PROB: f64 = MATE_STEP;
 
 /// Per-decision RNG seed derived from the agent seed and the ply.
 pub fn decision_seed(agent_seed: u64, ply: u32, stream: u64) -> u64 {
@@ -328,6 +351,8 @@ mod tests {
         assert!(win_prob(MATE - 2, 400.0) > win_prob(2000, 400.0));
         assert!(win_prob(-(MATE - 1), 400.0) < win_prob(-(MATE - 3), 400.0));
         assert!(win_prob(-(MATE - 3), 400.0) < win_prob(-2000, 400.0));
+        assert_eq!(win_prob(-(MATE - 1), 400.0), KC_PROB);
+        assert!(win_prob(30_000 - 120, 400.0) > win_prob(29_000, 400.0));
         assert_eq!(win_prob(0, 400.0), 0.5);
     }
 

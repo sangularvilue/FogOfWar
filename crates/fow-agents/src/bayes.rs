@@ -48,8 +48,9 @@ engine_config! {
         scale: f64 = 400.0, "win-probability logistic scale (cp per factor 10 of odds)";
         temp: f32 = 0.0, "softmax temperature over Q (0 = uniform over the best)";
         mix: f32 = 0.0, "uniform mixing weight";
-        states: usize = 200000, "belief cap max_states (resampled to half beyond)";
-        prior: PriorChoice = PriorChoice::Uniform, "opponent model in the belief: uniform|softmax|fitted";
+        states: usize = 100000, "belief cap max_states (resampled to half beyond)";
+        replays: u32 = 0, "belief replays per game after the (sampled) belief lost every state (0 = constraint sampling only)";
+        prior: PriorChoice = PriorChoice::Fitted, "opponent model in the belief: uniform|softmax|fitted";
     }
 }
 
@@ -97,7 +98,7 @@ fn entropy(ps: &[f64]) -> f64 {
 impl BayesAgent {
     pub fn new(cfg: BayesConfig) -> BayesAgent {
         BayesAgent {
-            tracker: Tracker::new(cfg.states, cfg.prior),
+            tracker: Tracker::new(cfg.states, cfg.prior, cfg.replays),
             cfg,
             seed: 0,
             rng: Rng::new(0),

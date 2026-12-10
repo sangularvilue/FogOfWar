@@ -215,8 +215,8 @@ fn loglik(model: Model, th: &[f64], d: &Data, sel: &[usize]) -> (f64, Vec<f64>) 
                 let a = (1.0 - eps) * qc / pc;
                 match model {
                     Model::Full => {
-                        for j in 0..n {
-                            let coef = a * ((j == dec.chosen) as u8 as f64 - q[j] / z);
+                        for (j, &qj) in q.iter().enumerate() {
+                            let coef = a * ((j == dec.chosen) as u8 as f64 - qj / z);
                             if coef == 0.0 {
                                 continue;
                             }
@@ -567,8 +567,8 @@ fn main() {
     eprintln!("generating games...");
     let data = generate(seed);
     let ngames = data.decs.iter().map(|d| d.game).max().unwrap_or(0) + 1;
-    let train: Vec<usize> = (0..data.decs.len()).filter(|&i| data.decs[i].game % 5 != 0).collect();
-    let test: Vec<usize> = (0..data.decs.len()).filter(|&i| data.decs[i].game % 5 == 0).collect();
+    let train: Vec<usize> = (0..data.decs.len()).filter(|&i| !data.decs[i].game.is_multiple_of(5)).collect();
+    let test: Vec<usize> = (0..data.decs.len()).filter(|&i| data.decs[i].game.is_multiple_of(5)).collect();
     println!(
         "data: {ngames} games, {} decisions ({} train / {} test), mean {:.1} legal moves; {:.1} s",
         data.decs.len(),

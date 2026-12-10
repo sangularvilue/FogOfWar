@@ -236,6 +236,27 @@ game = fc.play_game(agent, fc.Engine("guardian"), max_plies=300, seed=1)
 agent.value(obs)   # {'win':…, 'draw':…, 'loss':…, 'score':…}; agent.evaluate(obs)["belief"] (7,8,8)
 ```
 
+### Reference smoke run
+
+`runs/smoke.sh` (the three commands above; 4-core CPU shared with other
+jobs): 3000 games / 152k decisions of guardian + greedy, 6×64 net (1.02M
+parameters), 12 min → 1024 steps of 256 (1.8 epochs; ~410 samples/s
+under CPU contention, ~1,600 samples/s on an idle machine). Validation
+(held-out games): top-1 agreement with the teacher 0.81 (0.54 with the move
+actually played; KL 0.22), value accuracy 0.65, belief accuracy on hidden
+squares 0.883 vs 0.735 for "predict empty", 69 % of hidden enemy pieces
+located. Arena (200 colour-balanced games each):
+
+| | vs random | vs greedy | vs guardian |
+|---|---|---|---|
+| NN, T = 0 (arg-max) | 1.000 | 0.472 ± 0.068 | 0.407 ± 0.064 |
+| NN, T = 1 (sampled) | 1.000 | 0.453 ± 0.069 | 0.365 ± 0.066 |
+| guardian (teacher) | 1.000 | 0.652 ± 0.066 | 0.500 |
+| greedy (teacher) | 1.000 | 0.500 | 0.347 ± 0.066 |
+
+i.e. after 12 CPU minutes the net plays at about greedy level (between its
+two teachers); NN move time ≈ 2 ms on CPU (batch 1).
+
 ### Data format
 
 A data directory holds `meta.json` and `shard_00000.npz`, … (`np.savez_compressed`,

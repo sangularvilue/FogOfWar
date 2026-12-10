@@ -80,3 +80,96 @@ fn bayes_passes() {
     let r = run(s, s, &cfg(30, 21, "search:worlds=4,depth=1,states=2000"));
     check(&r, 10, 20);
 }
+
+// ---------------------------------------------------------------------
+// Power check: a PIMC agent that leaks the true position as one extra
+// world (weight 1/(K+1)) — the kind of bug a belief/search integration can
+// have — must be caught.
+
+use std::sync::{Arc, Mutex};
+
+use fow_agents::search::SearchAgent;
+use fow_agents::{SearchConfig, PriorChoice};
+use fow_core::rng::Rng;
+use fow_core::{Color, Game, Move, Observation, Position};
+use fow_engine::anticheat::check_with;
+use fow_engine::{Agent, EngineConfig};
+use fow_search::{score_to_win_prob, Searcher};
+
+type Truth = Arc<Mutex<Option<Position>>>;
+
+struct LeakyWorld {
+    inner: SearchAgent,
+    truth: Truth,
+    searcher: Searcher,
+}
+
+impl Agent for LeakyWorld {
+    fn name(&self) -> String {
+        "leaky-world".into()
+    }
+    fn new_game(&mut self, c: Color, seed: u64) {
+        self.inner.new_game(c, seed);
+    }
+    fn observe(&mut self, obs: &Observation) {
+        self.inner.observe(obs);
+    }
+    fn policy(&mut self, limits: &Limits) -> Vec<(Move, f32)> {
+        let p = self.inner.policy(limits);
+        let Some(d) = self.inner.last_decision().cloned() else {
+            return p;
+        };
+        let Some(pos) = self.truth.lock().unwrap().clone() else {
+            return p;
+        };
+        if d.forced || d.q.is_empty() {
+            return p;
+        }
+        let k = self.inner.config().worlds as f64;
+        let mut true_p = vec![0.5; d.moves.len()];
+        self.searcher.clear();
+        for (m, cp) in self.searcher.score_root_moves(&pos, self.inner.config().depth) {
+            if let Ok(i) = d.moves.binary_search(&m) {
+                true_p[i] = score_to_win_prob(cp);
+            }
+        }
+        let q: Vec<f64> = d
+            .q
+            .iter()
+            .zip(&true_p)
+            .map(|(a, b)| (a * k + b) / (k + 1.0))
+            .collect();
+        fow_agents::common::make_policy(&d.moves, &q, 0.0, 0.0)
+    }
+    fn rng(&mut self) -> &mut Rng {
+        self.inner.rng()
+    }
+}
+
+#[test]
+fn leaking_one_true_world_is_caught() {
+    let truths: [Truth; 2] = [Arc::default(), Arc::default()];
+    let cfg_s = SearchConfig {
+        worlds: 8,
+        depth: 2,
+        kcworlds: 16,
+        states: 5000,
+        prior: PriorChoice::Fitted,
+        ..SearchConfig::default()
+    };
+    assert!(cfg_s.label().starts_with("search("));
+    let mut make = |b: Branch| -> Box<dyn Agent> {
+        Box::new(LeakyWorld {
+            inner: SearchAgent::new(cfg_s.clone()),
+            truth: truths[b as usize].clone(),
+            searcher: Searcher::default(),
+        })
+    };
+    let mut hook = |b: Branch, g: &Game| {
+        *truths[b as usize].lock().unwrap() = Some(g.position().clone());
+    };
+    let r = check_with("leaky-world", &mut make, &cfg(40, 3, "greedy:temp=1"), &mut hook);
+    println!("{}", r.summary());
+    assert!(!r.passed(), "{}", r.summary());
+    assert!(r.mismatches > 0, "{}", r.summary());
+}

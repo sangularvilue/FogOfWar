@@ -37,7 +37,7 @@ use fow_engine::{engine_config, Agent, AgentInfo, EngineConfig, Limits};
 use fow_search::{SearchConfig as AbConfig, Searcher};
 
 use crate::common::{
-    win_prob, argmax, decision_seed, king_capture_probs, make_policy, one_hot, sample_worlds, status_str,
+    win_prob, KC_PROB, argmax, decision_seed, king_capture_probs, make_policy, one_hot, sample_worlds, status_str,
     total_weight, visible_king_capture, PriorChoice, Tracker, World,
 };
 
@@ -49,9 +49,11 @@ engine_config! {
         temp: f32 = 0.0, "softmax temperature over Q in win-probability units (0 = uniform over the best)";
         lambda: f32 = 0.0, "extra penalty lambda * P(our king capturable right after the move)";
         kcworlds: usize = 512, "worlds used to estimate P(king capturable)";
+        kcmix: bool = true, "Q = (1 - P_kc) * E[win prob | king safe after the move], with P_kc from kcworlds (false: plain mean over the searched worlds)";
         scale: f64 = 400.0, "win-probability logistic scale (cp per factor 10 of odds)";
-        states: usize = 200000, "belief cap max_states (resampled to half beyond)";
-        prior: PriorChoice = PriorChoice::Uniform, "opponent model in the belief: uniform|softmax|fitted";
+        states: usize = 100000, "belief cap max_states (resampled to half beyond)";
+        replays: u32 = 0, "belief replays per game after the (sampled) belief lost every state (0 = constraint sampling only)";
+        prior: PriorChoice = PriorChoice::Fitted, "opponent model in the belief: uniform|softmax|fitted";
         mix: f32 = 0.0, "uniform mixing weight";
         threads: usize = 1, "worker threads for the world searches (results identical for any value)";
         ttmb: usize = 4, "transposition table MiB per worker";
@@ -60,6 +62,7 @@ engine_config! {
 
 /// Worlds per batch when a node / time budget is set.
 const BATCH: usize = 8;
+
 
 /// Details of the last decision (diagnostics, tests, analysis tools).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -85,6 +88,12 @@ pub struct SearchDecision {
     pub search_secs: f64,
 }
 
+/// Policy of the current decision point: (ply, limits, policy).
+type CachedPolicy = (u32, Limits, Vec<(Move, f32)>);
+
+/// Win probabilities of one world and its node count.
+type WorldResult = (Vec<f64>, u64);
+
 /// E5: PIMC over the belief.
 pub struct SearchAgent {
     cfg: SearchConfig,
@@ -92,7 +101,7 @@ pub struct SearchAgent {
     rng: Rng,
     tracker: Tracker,
     searchers: Vec<Searcher>,
-    cache: Option<(u32, Limits, Vec<(Move, f32)>)>,
+    cache: Option<CachedPolicy>,
     info: Option<AgentInfo>,
     last: Option<SearchDecision>,
 }
@@ -100,7 +109,7 @@ pub struct SearchAgent {
 impl SearchAgent {
     pub fn new(cfg: SearchConfig) -> SearchAgent {
         SearchAgent {
-            tracker: Tracker::new(cfg.states, cfg.prior),
+            tracker: Tracker::new(cfg.states, cfg.prior, cfg.replays),
             cfg,
             seed: 0,
             rng: Rng::new(0),
@@ -207,7 +216,18 @@ impl SearchAgent {
             limits.nodes,
             deadline,
         );
-        let q: Vec<f64> = out.q.iter().map(|x| x / out.weight.max(1e-300)).collect();
+        let q: Vec<f64> = (0..moves.len())
+            .map(|j| {
+                if self.cfg.kcmix && out.w_safe[j] > 0.0 {
+                    // Stratified estimate: king-capture risk from the large
+                    // sample, the rest from the searched worlds.
+                    let safe = out.q_safe[j] / out.w_safe[j];
+                    (1.0 - kc[j]) * safe + kc[j] * KC_PROB
+                } else {
+                    out.q[j] / out.weight.max(1e-300)
+                }
+            })
+            .collect();
         let lambda = self.cfg.lambda as f64;
         let score: Vec<f64> = q.iter().zip(&kc).map(|(a, b)| a - lambda * b).collect();
         let policy = make_policy(&moves, &score, self.cfg.temp, self.cfg.mix);
@@ -218,7 +238,7 @@ impl SearchAgent {
             belief_size: Some(belief_len),
             notes: format!(
                 "best {} q={:.3} kc={:.3} belief={belief_len} {} worlds={}/{} depth={depth} \
-                 nodes={} belief_ms={:.2} search_ms={:.2}",
+                 nodes={} belief_ms={:.2} search_ms={:.2} {}",
                 moves[best],
                 q[best],
                 kc[best],
@@ -227,7 +247,8 @@ impl SearchAgent {
                 worlds.len(),
                 out.nodes,
                 belief_secs * 1e3,
-                search_secs * 1e3
+                search_secs * 1e3,
+                crate::common::belief_counters(self.tracker.belief())
             ),
         });
         self.last = Some(SearchDecision {
@@ -252,6 +273,10 @@ impl SearchAgent {
 pub(crate) struct WorldsOut {
     /// Σ_w ω_w · p_w(m).
     pub q: Vec<f64>,
+    /// Σ_w ω_w · p_w(m) over the worlds where our king is safe after m.
+    pub q_safe: Vec<f64>,
+    /// Σ_w ω_w over the worlds where our king is safe after m.
+    pub w_safe: Vec<f64>,
     /// Σ_w ω_w over the searched worlds.
     pub weight: f64,
     pub used: usize,
@@ -302,6 +327,8 @@ pub(crate) fn search_worlds(
     let batch = if budgeted { BATCH } else { worlds.len().max(1) };
     let mut out = WorldsOut {
         q: vec![0.0; moves.len()],
+        q_safe: vec![0.0; moves.len()],
+        w_safe: vec![0.0; moves.len()],
         weight: 0.0,
         used: 0,
         nodes: 0,
@@ -309,8 +336,13 @@ pub(crate) fn search_worlds(
     for chunk in worlds.chunks(batch) {
         let results = run_batch(searchers, states, chunk, moves, depth, scale);
         for (&(_, w), (p, n)) in chunk.iter().zip(results) {
-            for (acc, x) in out.q.iter_mut().zip(&p) {
-                *acc += w * x;
+            for (j, &x) in p.iter().enumerate() {
+                out.q[j] += w * x;
+                // Exactly the "king capturable right after m" score.
+                if x != KC_PROB {
+                    out.q_safe[j] += w * x;
+                    out.w_safe[j] += w;
+                }
             }
             out.weight += w;
             out.nodes += n;
@@ -333,7 +365,7 @@ fn run_batch(
     moves: &[Move],
     depth: u32,
     scale: f64,
-) -> Vec<(Vec<f64>, u64)> {
+) -> Vec<WorldResult> {
     let workers = searchers.len().min(chunk.len()).max(1);
     if workers == 1 {
         let s = &mut searchers[0];
@@ -343,7 +375,7 @@ fn run_batch(
             .collect();
     }
     let next = AtomicUsize::new(0);
-    let slots: Vec<Mutex<Option<(Vec<f64>, u64)>>> = (0..chunk.len()).map(|_| Mutex::new(None)).collect();
+    let slots: Vec<Mutex<Option<WorldResult>>> = (0..chunk.len()).map(|_| Mutex::new(None)).collect();
     std::thread::scope(|sc| {
         for s in searchers.iter_mut().take(workers) {
             let (next, slots) = (&next, &slots);

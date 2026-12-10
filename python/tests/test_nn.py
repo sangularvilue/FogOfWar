@@ -7,6 +7,7 @@ import json
 import random
 import sys
 import subprocess
+import time
 
 import numpy as np
 import pytest
@@ -247,6 +248,22 @@ def test_train_cli_agent_and_evaluate(shard_dir, tmp_path):
     assert r["as_white"]["games"] == 1 and r["as_black"]["games"] == 1
     assert "greedy" in res["baselines"]
     assert json.loads((tmp_path / "eval.json").read_text())["games"] == 2
+
+
+def test_train_time_budget(shard_dir, tmp_path):
+    # --minutes alone: wall-clock cosine schedule, stops at the deadline, evaluates on a timer.
+    out = tmp_path / "timed"
+    t0 = time.time()
+    train.main(["--data", str(shard_dir), "--out", str(out), "--blocks", "1", "--channels", "8",
+                "--minutes", "0.1", "--batch-size", "16", "--warmup", "2", "--val-frac", "0.2", "--quiet"])
+    assert time.time() - t0 < 60
+    lines = [json.loads(x) for x in (out / "log.jsonl").read_text().splitlines()]
+    summary = json.loads((out / "summary.json").read_text())["summary"]
+    assert summary["steps"] > 0 and np.isfinite(summary["best_val_loss"])
+    assert any(x["type"] == "val" for x in lines)
+    lrs = [x["lr"] for x in lines if x["type"] == "train" and "lr" in x]
+    if len(lrs) >= 2:
+        assert lrs[-1] < lrs[0]  # decays on the clock
 
 
 def test_score_summary():
