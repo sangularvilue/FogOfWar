@@ -26,7 +26,7 @@ from fogchess.play.server import PlayServer
 from fogchess.play.session import GameSession, san
 
 REPO = Path(__file__).resolve().parents[2]
-CHECKPOINT = REPO / "runs" / "train" / "gg3k_6x64" / "best.pt"
+CHECKPOINT = REPO / "models" / "starter-imitation-6x64" / "best.pt"
 
 
 def _has_torch() -> bool:
@@ -295,7 +295,7 @@ def test_catalog_and_page(client, server):
     assert cat["belief_available"] is True
     if _has_torch() and CHECKPOINT.exists():
         nets = {n["name"]: n for n in cat["networks"]}
-        assert "gg3k_6x64" in nets and "ResNet" in nets["gg3k_6x64"]["summary"]
+        assert "starter-imitation-6x64" in nets and "ResNet" in nets["starter-imitation-6x64"]["summary"]
     # the page is self-contained and locked down
     conn = http.client.HTTPConnection("127.0.0.1", server.port)
     conn.request("GET", "/")
@@ -504,10 +504,10 @@ def test_prefs_roundtrip(client, tmp_path):
     assert client.ok("/api/catalog")["prefs"]["theme"] == "dark"
 
 
-@pytest.mark.skipif(not (_has_torch() and CHECKPOINT.exists()), reason="needs torch and runs/train/gg3k_6x64/best.pt")
+@pytest.mark.skipif(not (_has_torch() and CHECKPOINT.exists()), reason="needs torch and models/starter-imitation-6x64/best.pt")
 def test_network_opponent(client, server):
     cat = client.ok("/api/catalog")
-    net = next(n for n in cat["networks"] if n["name"] == "gg3k_6x64")
+    net = next(n for n in cat["networks"] if n["name"] == "starter-imitation-6x64")
     st = client.wait_turn(client.new({"kind": "nn", "id": net["id"], "temperature": 0}, "black"))
     assert st["opponent"]["kind"] == "nn" and st["opponent"]["device"] in ("cpu", "mps", "cuda")
     rng = random.Random(1)

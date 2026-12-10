@@ -257,7 +257,7 @@ async function main() {
     await page.keyboard.press("Escape");
     // dark mode, playing Black (against a network if one is installed)
     while ((await page.evaluate(() => document.documentElement.dataset.theme)) !== "dark") await page.click("#theme-btn");
-    const nn = catalog.networks.find((x) => x.name === "gg3k_6x64") || catalog.networks[0];
+    const nn = catalog.networks.find((x) => x.name === "starter-imitation-6x64") || catalog.networks[0];
     for (let attempt = 0; attempt < 6; attempt++) {
       await newGameViaUI(nn ? `nn:${nn.id}` : "engine:scout", "black");
       s = await playOut(400, ["e7e6", "d7d5", "g8f6", "f8e7", "e8g8", "b8c6"], async (x) => x.ply >= 14 && Object.keys(x.view.enemy).length >= 2 && x.just_lost.length === 0);
