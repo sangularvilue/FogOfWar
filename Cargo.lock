@@ -57,6 +57,7 @@ dependencies = [
  "fow-agents",
  "fow-core",
  "fow-engine",
+ "rayon",
 ]
 
 [[package]]
