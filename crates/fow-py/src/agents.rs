@@ -285,3 +285,36 @@ impl PyEngine {
         format!("Engine({:?}, seed={})", self.name, self.seed)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_agent_knows_every_engine_and_refuses_oracles() {
+        let names = known_engines();
+        assert!(names.len() >= 4);
+        for n in &names {
+            let a = build_agent(n).unwrap();
+            assert_eq!(build_agent(&a.name()).unwrap().name(), a.name());
+            assert!(engines_help().contains(n.as_str()));
+        }
+        assert!(build_agent("oracle-greedy").is_err());
+        assert!(build_agent("nosuch").is_err());
+    }
+
+    #[test]
+    fn datagen_uses_build_agent() {
+        let cfg = fow_data::DatagenConfig {
+            white_specs: vec!["guardian".into()],
+            black_specs: vec!["random".into()],
+            games: 2,
+            threads: 2,
+            max_plies: 60,
+            ..Default::default()
+        };
+        let (r, s) = fow_data::generate(&cfg, &build_agent).unwrap();
+        assert_eq!(r.num_games(), 2);
+        assert_eq!(s.decisions, r.len());
+    }
+}

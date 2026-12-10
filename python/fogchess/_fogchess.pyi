@@ -6,7 +6,7 @@ vertically for Black), file 0 is the a-file (never mirrored). Square names
 and UCI strings are always absolute.
 """
 
-from typing import Iterable, Optional, Tuple
+from typing import Any, Iterable, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
@@ -17,6 +17,9 @@ WHITE: int  # 0
 BLACK: int  # 1
 START_FEN: str
 OBS_BYTES_LEN: int  # 115
+NUM_FEATURE_PLANES: int  # 32 (FeatureEncoder v1)
+FEATURES_VERSION: int  # 1
+FEATURE_PLANE_NAMES: list[str]
 __version__: str
 
 class IllegalMoveError(ValueError):
@@ -162,3 +165,69 @@ def encode_batch(
     masks_out: Optional[npt.NDArray[np.bool_]] = None,
 ) -> Tuple[npt.NDArray[np.float32], npt.NDArray[np.bool_]]:
     """(planes (N, 16, 8, 8), masks (N, 4672))."""
+
+
+class Engine:
+    """A Rust engine behind the Opponent protocol. Accepts only Observations
+    (anything else, in particular a Game, raises TypeError)."""
+
+    def __init__(self, spec: str, seed: int = 0, nodes: Optional[int] = None, depth: Optional[int] = None) -> None: ...
+    def reset(self, color: int, seed: Optional[int] = None) -> None: ...
+    def observe(self, obs: Observation) -> None: ...
+    def act(self, obs: Observation) -> int:
+        """Action index sampled from the engine's policy with its seeded RNG."""
+    def policy(self, obs: Observation) -> npt.NDArray[np.float32]:
+        """Dense (4672,) distribution over the legal actions."""
+    def policy_moves(self, obs: Observation) -> list[Tuple[str, float]]: ...
+    def last_info(self) -> Optional[dict[str, Any]]:
+        """{"value": float | None, "belief_size": int | None, "notes": str}."""
+    @property
+    def name(self) -> str: ...
+    @property
+    def spec(self) -> str: ...
+    @property
+    def seed(self) -> int: ...
+    @property
+    def color(self) -> Optional[int]: ...
+
+class FeatureEncoder:
+    """NN input features (v1, docs/FEATURES.md) from one player's own
+    observation stream: reset(color), then observe(obs) for every observation."""
+
+    def __init__(self, color: Optional[int] = None) -> None: ...
+    def reset(self, color: int) -> None: ...
+    def observe(self, obs: Observation) -> None: ...
+    def planes(self) -> npt.NDArray[np.float32]:
+        """Float32 (NUM_FEATURE_PLANES, 8, 8), observer orientation."""
+    def planes_u8(self) -> npt.NDArray[np.uint8]:
+        """round(planes() * 255) — the form stored by generate_games."""
+    @property
+    def num_planes(self) -> int: ...
+    @property
+    def version(self) -> int: ...
+    @property
+    def version_id(self) -> str: ...
+    @property
+    def color(self) -> Optional[int]: ...
+    @property
+    def ply(self) -> Optional[int]: ...
+
+def generate_games(
+    white_specs: list[str],
+    black_specs: list[str],
+    games: int,
+    seed: int = 0,
+    threads: int = 0,
+    max_plies: int = 300,
+    opening_random_plies: int = 0,
+    opening_random_prob: float = 1.0,
+    temperature: float = 1.0,
+    game_offset: int = 0,
+    nodes: Optional[int] = None,
+    depth: Optional[int] = None,
+) -> dict[str, Any]:
+    """Engine-vs-engine imitation data: per-decision and per-game NumPy
+    arrays plus metadata (see python/README.md, "Data format")."""
+
+def engine_names() -> list[str]: ...
+def engine_help() -> str: ...

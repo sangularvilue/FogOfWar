@@ -21,6 +21,9 @@ classifiers = [
 
 [project.optional-dependencies]
 gym = ["gymnasium>=0.29"]
+# fogchess.nn (training / NNAgent); on Linux without a GPU prefer the CPU
+# wheel: pip install torch --index-url https://download.pytorch.org/whl/cpu
+nn = ["torch>=2.1"]
 test = ["pytest>=7", "gymnasium>=0.29"]
 
 [tool.maturin]

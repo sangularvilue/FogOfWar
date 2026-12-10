@@ -308,7 +308,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--warmup", type=int, default=200, help="linear warm-up steps")
     p.add_argument("--steps", type=int, default=None, help="total optimiser steps (cosine schedule length)")
     p.add_argument("--epochs", type=float, default=None, help="alternative to --steps")
-    p.add_argument("--minutes", type=float, default=None, help="time budget; sets --steps from measured speed if not given")
+    p.add_argument("--minutes", type=float, default=None,
+                   help="time budget (hard stop); alone, the cosine schedule runs on wall-clock time")
     p.add_argument("--belief-weight", type=float, default=0.5)
     p.add_argument("--value-weight", type=float, default=1.0)
     p.add_argument("--grad-clip", type=float, default=1.0)
@@ -370,11 +371,22 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     elif not args.minutes:
         total["steps"] = max(1, int(train_idx.size / args.batch_size))  # one epoch
 
+    # With only --minutes the cosine runs on wall-clock time: the LR reaches
+    # its minimum exactly at the deadline whatever the throughput.
+    time_mode = total["steps"] is None
+    clock: Dict[str, Optional[float]] = {"deadline": None, "decay_start": None}
+
     def lr_lambda(step: int) -> float:
         if step < args.warmup:
             return (step + 1) / args.warmup
-        t = total["steps"] or 10**9
-        frac = min(max(step - args.warmup, 0) / max(t - args.warmup, 1), 1.0)
+        if time_mode:
+            now = time.time()
+            if clock["decay_start"] is None:
+                clock["decay_start"] = now
+            span = max((clock["deadline"] or now) - clock["decay_start"], 1e-9)
+            frac = min((now - clock["decay_start"]) / span, 1.0)
+        else:
+            frac = min(max(step - args.warmup, 0) / max(total["steps"] - args.warmup, 1), 1.0)
         return args.min_lr_frac + (1 - args.min_lr_frac) * 0.5 * (1 + math.cos(math.pi * frac))
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
@@ -410,8 +422,14 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     window: Dict[str, float] = {}
     t_win = time.time()
     eval_every = args.eval_every
+    if eval_every <= 0 and total["steps"] is not None:
+        eval_every = max(total["steps"] // 8, 50)
     history: List[Dict[str, Any]] = []
     deadline = t0 + args.minutes * 60 if args.minutes else None
+    clock["deadline"] = deadline
+    # Time mode without --eval-every: ~8 evaluations spread over the budget.
+    eval_interval = (deadline - t0) / 8 if (time_mode and eval_every <= 0) else None
+    next_eval_time = t0 + eval_interval if eval_interval else None
     eval_seconds = 0.0
 
     def run_eval() -> Dict[str, Any]:
@@ -469,19 +487,17 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 window[k] = window.get(k, 0.0) + v.item()
             window["n"] = window.get("n", 0.0) + 1
 
-            # Time budget: fix the schedule length from the measured speed.
-            if total["steps"] is None and step == 20:
+            # Time budget: report the expected number of steps (informative).
+            if time_mode and step == 20:
                 t_calib = time.time()
-            if total["steps"] is None and step == 70 and t_calib is not None:
+            if time_mode and step == 70 and t_calib is not None:
                 rate = 50 / (time.time() - t_calib)
-                remaining = deadline - time.time()
-                total["steps"] = step + max(1, int(rate * remaining * 0.93))
+                expected = step + int(rate * (deadline - time.time()))
                 log(
-                    {"type": "calibration", "steps_per_second": rate, "total_steps": total["steps"]},
-                    f"[train] {rate:.1f} steps/s ({rate * args.batch_size:,.0f} samples/s) -> {total['steps']} steps",
+                    {"type": "calibration", "steps_per_second": rate, "expected_steps": expected},
+                    f"[train] {rate:.1f} steps/s ({rate * args.batch_size:,.0f} samples/s) -> ~{expected} steps "
+                    f"in the time budget (cosine schedule on wall-clock time)",
                 )
-            if eval_every <= 0 and total["steps"] is not None:
-                eval_every = max(total["steps"] // 8, 50)
 
             if step % args.log_every == 0:
                 dt = time.time() - t_win
@@ -496,7 +512,8 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 )
                 log(
                     rec,
-                    f"step {step}/{total['steps'] or '?'} lr {rec['lr']:.2e} loss {rec['loss']:.3f} "
+                    (f"step {step} ({(deadline - time.time()) / 60:.1f} min left)" if time_mode else f"step {step}/{total['steps']}")
+                    + f" lr {rec['lr']:.2e} loss {rec['loss']:.3f} "
                     f"(p {rec['policy']:.3f} v {rec['value']:.3f} b {rec['belief']:.3f}) "
                     f"{rec['samples_per_second']:,.0f} samples/s",
                 )
@@ -504,6 +521,10 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
                 t_win = time.time()
             if eval_every > 0 and step % eval_every == 0 and (total["steps"] is None or step < total["steps"]):
                 run_eval()
+            elif next_eval_time is not None and time.time() >= next_eval_time and time.time() < deadline - 5:
+                run_eval()
+                while next_eval_time <= time.time():  # skip slots the evaluation used up
+                    next_eval_time += eval_interval
     finally:
         pre.close()
     final = run_eval()

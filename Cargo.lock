@@ -54,6 +54,7 @@ dependencies = [
 name = "fow-arena"
 version = "0.1.0"
 dependencies = [
+ "fow-agents",
  "fow-core",
  "fow-engine",
 ]

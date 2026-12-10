@@ -12,7 +12,8 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use fow_core::{Color, DrawReason, Game, Move, Outcome};
-use fow_engine::{make_player, mix_seed, AgentInfo, Limits, Player};
+use fow_agents::make_player;
+use fow_engine::{mix_seed, AgentInfo, Limits, Player};
 
 use crate::stats::{elo_ci, mean_ci95, Wdl};
 
@@ -36,8 +37,10 @@ pub struct SideStats {
     pub capturable: u32,
     /// ... and the opponent did so on the next ply.
     pub exploited: u32,
-    /// Total thinking time (ns).
+    /// Total thinking time in `choose_move` (ns).
     pub think_ns: u64,
+    /// Total time in `observe` (ns): belief updates for belief agents.
+    pub observe_ns: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -120,10 +123,12 @@ pub fn play_game(
     for c in Color::ALL {
         ps[c.index()].new_game(c, seeds[c.index()]);
     }
-    for c in Color::ALL {
-        ps[c.index()].observe(&game.observation(c));
-    }
     let mut stats = [SideStats::default(); 2];
+    for c in Color::ALL {
+        let t = Instant::now();
+        ps[c.index()].observe(&game.observation(c));
+        stats[c.index()].observe_ns += t.elapsed().as_nanos() as u64;
+    }
     let mut pending = [false; 2];
     while !game.is_over() {
         let mover = game.side_to_move();
@@ -155,7 +160,9 @@ pub fn play_game(
             h(&game, m, ps[mi].last_info());
         }
         for c in Color::ALL {
+            let t = Instant::now();
             ps[c.index()].observe(&game.observation(c));
+            stats[c.index()].observe_ns += t.elapsed().as_nanos() as u64;
         }
     }
     (game, stats)
@@ -238,6 +245,7 @@ pub struct SideAgg {
     pub capturable: u64,
     pub exploited: u64,
     pub think_ns: u64,
+    pub observe_ns: u64,
 }
 
 impl SideAgg {
@@ -247,6 +255,7 @@ impl SideAgg {
         self.capturable += s.capturable as u64;
         self.exploited += s.exploited as u64;
         self.think_ns += s.think_ns;
+        self.observe_ns += s.observe_ns;
     }
 
     pub fn capturable_rate(&self) -> f64 {
@@ -261,8 +270,19 @@ impl SideAgg {
         }
     }
 
+    /// Mean `choose_move` time per move (µs).
     pub fn us_per_move(&self) -> f64 {
         self.think_ns as f64 / 1000.0 / self.moves.max(1) as f64
+    }
+
+    /// Mean `observe` time (belief updates) per own move (µs).
+    pub fn observe_us_per_move(&self) -> f64 {
+        self.observe_ns as f64 / 1000.0 / self.moves.max(1) as f64
+    }
+
+    /// Mean total compute (`choose_move` + `observe`) per own move (µs).
+    pub fn total_us_per_move(&self) -> f64 {
+        self.us_per_move() + self.observe_us_per_move()
     }
 }
 

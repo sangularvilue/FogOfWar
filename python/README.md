@@ -103,7 +103,10 @@ black)` does this for two `Opponent`s.
 | `SingleAgentEnv(opponent=None, agent_color=0, max_plies=None, fen=None, illegal_action="raise")` | `reset(seed=None, options=None)`, `step(a)`, `agent_color`, `legal_action_mask()`, `render()`, `referee`; info: `legal_action_mask`, `to_play`, `ply`, `agent_color`, `outcome`, `new_observations`, `illegal_action` |
 | `SingleAgentGymEnv(...)` (needs gymnasium; also `gymnasium.make("fogchess/FogChess-v0")`) | obs `{"planes": Box(16,8,8), "action_mask": MultiBinary(4672)}`, `Discrete(4672)`, `action_masks()`, `info["observation"]` |
 | agents | `Opponent` protocol (`reset(color, seed)`, `observe(obs)`, `act(obs) -> int`), `RandomOpponent(seed)`, `CallableOpponent(fn)`, `as_opponent(x)`, `play_game(white, black, fen=, max_plies=, seed=) -> Game` |
-| misc | `render_observation(obs, perspective="observer"/"rotated"/"white", unicode=False)`, `IllegalMoveError` (a `ValueError`), `NUM_PLANES` = 16, `NUM_ACTIONS` = 4672, `WHITE` = 0, `BLACK` = 1, `START_FEN`, `OBS_BYTES_LEN` |
+| `Engine(spec, seed=0, nodes=None, depth=None)` — Rust engines (`engine_names()`: random, greedy, scout, guardian; `engine_help()` lists parameters) | `Opponent` protocol: `reset(color, seed=None)`, `observe(obs)`, `act(obs) -> int`; `policy(obs)` → float32 (4672,) dense, `policy_moves(obs)` → `[(uci, p)]`, `last_info()` → `{value, belief_size, notes}` or None, `name`, `spec`, `seed`, `color`. Accepts **only** `Observation`s (a `Game` raises `TypeError`); `act`/`policy` first feed `obs` if it is new |
+| `FeatureEncoder(color=None)` — NN features v1 (`docs/FEATURES.md`) | `reset(color)`, `observe(obs)` (every observation, in order), `planes()` float32 (32,8,8), `planes_u8()` uint8 (the stored training form), `num_planes`, `version`, `version_id`, `color`, `ply` |
+| `generate_games(white_specs, black_specs, games, seed=0, threads=0, max_plies=300, opening_random_plies=0, opening_random_prob=1.0, temperature=1.0, game_offset=0, nodes=None, depth=None)` | parallel engine-vs-engine imitation data → dict of NumPy arrays (see *Training*); GIL released; deterministic per `(seed, game index)` |
+| misc | `render_observation(obs, perspective="observer"/"rotated"/"white", unicode=False)`, `IllegalMoveError` (a `ValueError`), `NUM_PLANES` = 16, `NUM_ACTIONS` = 4672, `NUM_FEATURE_PLANES` = 32, `FEATURES_VERSION` = 1, `FEATURE_PLANE_NAMES`, `WHITE` = 0, `BLACK` = 1, `START_FEN`, `OBS_BYTES_LEN` |
 
 Conventions:
 
@@ -129,3 +132,142 @@ Throughput (one core, Linux x86-64 dev box, `pytest -s python/tests/test_through
 ~430k random plies/s via `Game`, ~200–270k plies/s via the envs, ~1.1M
 observations/s for `planes()` + `legal_action_mask()` (single calls, or
 batched into reused `out=` buffers; ~0.7M/s batched into fresh arrays).
+
+## Training (supervised imitation, Phase III)
+
+Pipeline: Rust engines play each other (`generate_games`), every decision of
+both players is recorded, and a PyTorch ResNet learns the teacher's policy,
+the game result and the hidden board. Code: `python/fogchess/nn/`
+(`model.py`, `data.py`, `gen_data.py`, `train.py`, `agent.py`,
+`evaluate.py`). PyTorch is optional: `import fogchess` and the data tools
+work without it.
+
+**Information isolation.** The network's *inputs* are
+`FeatureEncoder` planes computed from the player's own observation stream —
+by the same Rust code at data-generation time and at play time (`NNAgent`
+feeds `planes_u8()`, exactly what was stored). The true board appears only
+as the belief-head *label*. See `docs/FEATURES.md` for the 32 planes.
+
+### Setup
+
+```bash
+source .venv/bin/activate
+maturin develop --release                     # after any Rust change
+pip install torch --index-url https://download.pytorch.org/whl/cpu   # Linux, CPU only
+# macOS (Apple silicon): plain `pip install torch` — the default wheel includes MPS
+python -c "import torch; print(torch.backends.mps.is_available())"   # True on Apple silicon
+```
+
+### 1. Generate data
+
+```bash
+python -m fogchess.nn.gen_data --out runs/data/gg3k --games 3000 \
+    --teachers guardian greedy --opening-random-plies 8 --opening-random-prob 0.5 \
+    --seed 1 --shard-games 500
+```
+
+* `--teachers` (or separate `--white` / `--black` lists): per game, each
+  colour's engine is drawn uniformly from its list (any `fogchess.Engine`
+  spec, e.g. `guardian:temp=0.3`).
+* `--opening-random-plies K --opening-random-prob P`: each of the first K
+  plies is a uniformly random legal move with probability P (the teacher's
+  policy is still recorded as the target; such records have `random_move=1`).
+* `--temperature`: 1 samples the teacher's policy, 0 plays its arg-max.
+* Deterministic per `(seed, game index)`, independent of `--threads`;
+  `--resume` continues an interrupted run. Throughput: ~200k decisions/s on
+  4 cores with the heuristic teachers (3000 games ≈ 152k decisions in 4 s).
+
+### 2. Train
+
+```bash
+python -m fogchess.nn.train --data runs/data/gg3k --out runs/train/gg3k_6x64 \
+    --blocks 6 --channels 64 --minutes 12        # time budget; cosine LR schedule on wall-clock time
+# or: --steps N / --epochs E;  default model: --blocks 8 --channels 96 (~2.0M params)
+```
+
+* Device: `--device auto` picks CUDA, then Apple **MPS**, then CPU.
+  Mixed precision (`--amp auto`): bf16 on CUDA (fp16 + GradScaler on older
+  GPUs), fp16 on MPS (with GradScaler where supported), off on CPU; the
+  choice is probed at start-up and falls back to float32. `--amp off`
+  forces float32.
+* Optimiser: AdamW (no decay on biases/BN), linear warm-up + cosine decay,
+  gradient clipping. Train/val split by game (`--val-frac 0.05`).
+* Losses: soft-target cross-entropy of the teacher's policy over the
+  **legal** actions + value cross-entropy (win/draw/loss for the mover) +
+  `--belief-weight` × belief cross-entropy on the **not visible** squares.
+* Logs (stdout and `log.jsonl`): loss components, policy KL to the
+  teacher, top-1 agreement with the teacher (the net's best legal move is one
+  of the teacher's best), agreement with the move played, value accuracy,
+  belief accuracy on hidden squares vs the "predict empty" baseline, recall
+  of hidden enemy pieces, samples/s. Outputs: `best.pt` (lowest val loss),
+  `last.pt`, `summary.json`. A checkpoint holds the model config, the feature
+  version / plane count, the arguments and the metrics.
+
+macOS / MPS notes:
+
+* Use a native arm64 Python (see *Install*); `--device mps` (or `auto`).
+* The first MPS steps are slow (kernel compilation). With `--minutes`
+  alone the LR schedule follows wall-clock time, so slow phases do not
+  leave the run with an undecayed LR; use `--steps` / `--epochs` for
+  step-reproducible schedules.
+* If an op is unsupported on your torch version, run with
+  `PYTORCH_ENABLE_MPS_FALLBACK=1` (falls back to CPU for that op) or
+  `--amp off` (fp16 issues). Bigger batches (`--batch-size 512`–`1024`)
+  use the GPU better; scale `--lr` roughly with the batch size.
+* Data generation is CPU-bound Rust (all cores); generate first, then train.
+
+### 3. Evaluate / play
+
+```bash
+python -m fogchess.nn.evaluate --checkpoint runs/train/gg3k_6x64/best.pt \
+    --opponents random greedy guardian --games 200 --baseline guardian greedy \
+    --out runs/eval/gg3k_6x64.json
+```
+
+Colour-balanced games through `play_game` (each side sees only its own
+observations); prints W/D/L, score ± 95 % CI, Elo difference and the score
+by colour. `--baseline` plays the given engines against the same opponents
+for reference. In code:
+
+```python
+from fogchess.nn import NNAgent
+agent = NNAgent("runs/train/gg3k_6x64/best.pt", device="cpu", temperature=0.0)
+game = fc.play_game(agent, fc.Engine("guardian"), max_plies=300, seed=1)
+agent.value(obs)   # {'win':…, 'draw':…, 'loss':…, 'score':…}; agent.evaluate(obs)["belief"] (7,8,8)
+```
+
+### Data format
+
+A data directory holds `meta.json` and `shard_00000.npz`, … (`np.savez_compressed`,
+one `generate_games` call each, consecutive `game_offset` ranges). Per
+decision record (N per shard):
+
+| key | dtype / shape | content |
+|---|---|---|
+| `planes` | uint8 (N, 32, 8, 8) | `round(255 ·` FeatureEncoder planes`)` of the mover — the only network input |
+| `legal_offsets` | int64 (N+1,) | CSR row pointers into the next two arrays |
+| `legal_actions` | int16 (M,) | every legal action of the record, sorted |
+| `legal_probs` | float32 (M,) | the teacher's probability of each legal action (sums to 1) |
+| `action` | int16 (N,) | action actually played |
+| `outcome` | int8 (N,) | final result for the mover: +1 / 0 / −1 |
+| `hidden_label` | uint8 (N, 8, 8) | TRUE board (label only), observer orientation: 0 empty or own, 1–6 enemy P, N, B, R, Q, K |
+| `hidden_mask` | uint64 (N,) | bit `rank*8+file` set iff that square is **not** visible (belief-loss mask) |
+| `ply`, `game`, `color`, `teacher` | uint16, int64, uint8, uint8 | ply, global game index, mover, index into `meta.json` `specs` |
+| `value` | float32 (N,) | teacher's `last_info().value` (NaN if none) |
+| `random_move` | uint8 (N,) | 1 iff the move was an opening-randomisation move |
+
+Per game (G): `game_index`, `game_white`, `game_black` (spec indices),
+`game_result` (White's view), `game_reason` (1/2 White/Black captured the
+king, 3 fifty-move, 4 repetition, 5 no legal moves, 6 max plies),
+`game_plies`. `meta.json`: format version, `features_version`,
+`num_planes`, `plane_names`, `specs`, `agent_names` (full configs), the
+generation arguments, per-shard counts / sizes / timing and a summary.
+
+Size: ~2.3 KB per record in memory (2048 B planes + 64 B label + CSR
+≈ 6 B per legal action), **~163 B per record on disk** (the planes are
+sparse and compress well). `fogchess.nn.data.load_data(dirs)` loads one or
+more directories into memory (re-numbering games, merging spec lists);
+`collate(data, idx)` builds a batch with dense `policy_target` /
+`legal_mask` (B, 4672), `value_target` (0 win / 1 draw / 2 loss),
+`belief_target` and `belief_mask` (B, 8, 8); `FogDataset` wraps it for a
+`torch.utils.data.DataLoader`.

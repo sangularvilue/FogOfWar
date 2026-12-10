@@ -15,8 +15,9 @@ use std::str::FromStr;
 use std::time::Instant;
 
 use fow_core::{Color, Move};
-use fow_engine::anticheat::{check_spec, AntiCheatConfig};
-use fow_engine::{agent_names, agent_specs_help, make_player, Limits, Spec};
+use fow_agents::{agent_names, agent_specs_help, make_agent, make_player};
+use fow_engine::anticheat::{check_with_opponent, AntiCheatConfig, AntiCheatReport};
+use fow_engine::{Limits, Spec};
 
 use json::Json;
 use runner::{
@@ -278,6 +279,7 @@ fn record_json(r: &GameRecord, labels: &[&str]) -> Json {
             ("king_capturable", Json::int(s.capturable)),
             ("exploited", Json::int(s.exploited)),
             ("think_us", Json::num((s.think_ns as f64 / 1000.0).round())),
+            ("observe_us", Json::num((s.observe_ns as f64 / 1000.0).round())),
         ])
     };
     Json::obj(vec![
@@ -307,6 +309,8 @@ fn fow_json(a: &SideAgg) -> Json {
         ("exploited", Json::int(a.exploited as i64)),
         ("exploit_rate", Json::num(a.exploit_rate())),
         ("mean_us_per_move", Json::num(a.us_per_move())),
+        ("mean_observe_us_per_move", Json::num(a.observe_us_per_move())),
+        ("mean_total_us_per_move", Json::num(a.total_us_per_move())),
     ])
 }
 
@@ -412,9 +416,19 @@ fn cmd_match(opts: &Opts) -> Result<i32, String> {
         pct(fb.exploit_rate())
     );
     println!(
-        "  mean time / move          {:>9.1} µs {:>9.1} µs",
-        fa.us_per_move(),
-        fb.us_per_move()
+        "  mean time / move (total)  {:>9.2} ms {:>9.2} ms",
+        fa.total_us_per_move() / 1e3,
+        fb.total_us_per_move() / 1e3
+    );
+    println!(
+        "    choose_move (search)    {:>9.2} ms {:>9.2} ms",
+        fa.us_per_move() / 1e3,
+        fb.us_per_move() / 1e3
+    );
+    println!(
+        "    observe (belief)        {:>9.2} ms {:>9.2} ms",
+        fa.observe_us_per_move() / 1e3,
+        fb.observe_us_per_move() / 1e3
     );
 
     let labels: Vec<&str> = vec!["A", "B"];
@@ -568,18 +582,22 @@ fn cmd_roundrobin(opts: &Opts) -> Result<i32, String> {
         reasons_str(&reasons)
     );
     println!(
-        "FoW (referee only): king left capturable per move, share exploited next ply, time"
+        "FoW (referee only): king left capturable per move, share exploited next ply, \
+         time per move (choose_move + observe)"
     );
     for i in 0..n {
         let f = &fow[i];
         println!(
-            "  {:<w$}  W {:>6}  B {:>6}   capturable {:>6}  exploited {:>6}  {:>8.1} µs/move",
+            "  {:<w$}  W {:>6}  B {:>6}   capturable {:>6}  exploited {:>6}  {:>9.2} ms/move \
+             ({:.2} + {:.2})",
             short(&specs[i], w),
             pct(white[i].score()),
             pct(black[i].score()),
             pct(f.capturable_rate()),
             pct(f.exploit_rate()),
-            f.us_per_move(),
+            f.total_us_per_move() / 1e3,
+            f.us_per_move() / 1e3,
+            f.observe_us_per_move() / 1e3,
             w = w
         );
     }
@@ -670,11 +688,27 @@ fn cmd_anticheat(opts: &Opts) -> Result<i32, String> {
     let mut failed = false;
     for s in &specs {
         let t0 = Instant::now();
-        let r = check_spec(s, &cfg);
+        let r = check_registered(s, &cfg);
         println!("{}  ({:.2} s)", r.summary(), t0.elapsed().as_secs_f64());
         failed |= !r.passed();
     }
     Ok(if failed { 1 } else { 0 })
+}
+
+/// The anti-cheat harness on any engine of the full registry (tested agent
+/// and opponent).
+fn check_registered(spec: &str, cfg: &AntiCheatConfig) -> AntiCheatReport {
+    if let Err(e) = make_agent(spec) {
+        return AntiCheatReport {
+            spec: spec.to_string(),
+            error: Some(e),
+            ..AntiCheatReport::default()
+        };
+    }
+    let opponent = cfg.opponent.clone();
+    let mut make = |_| make_agent(spec).expect("validated");
+    let mut make_opp = move || make_agent(&opponent);
+    check_with_opponent(spec, &mut make, &mut make_opp, cfg, &mut |_, _| {})
 }
 
 // ----------------------------------------------------------------- play

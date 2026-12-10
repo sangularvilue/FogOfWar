@@ -12,3 +12,4 @@ path = "src/main.rs"
 [dependencies]
 fow-core = { path = "../fow-core" }
 fow-engine = { path = "../fow-engine" }
+fow-agents = { path = "../fow-agents" }
