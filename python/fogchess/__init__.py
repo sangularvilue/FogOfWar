@@ -19,8 +19,11 @@ Quick reference
 ``Engine(spec, seed=0)``                Rust engine (random/greedy/scout/guardian/bayes/search) as an ``Opponent``
 ``FeatureEncoder(version=2)``           NN input features from one player's observation stream (v1: 32, v2: 41 planes)
 ``Belief(color)``                      positions consistent with one player's own observations; marginals
+``Tokenizer(color)``                    raw observation-stream tokens for sequence models (``decode_tokens`` inverts them)
+``replay_games``                        both players' token streams + training labels of games rebuilt from move lists
 ``generate_games``                      parallel engine-vs-engine imitation data (dict of arrays)
 ``fogchess.nn``                         PyTorch model / training / NNAgent (needs torch; import explicitly)
+``fogchess.seq``                        sequence (transformer) model over the token stream / SeqAgent (needs torch)
 ``fogchess.play``                       desktop GUI: play against any engine or network (``python -m fogchess.play``)
 """
 
@@ -33,8 +36,13 @@ from ._fogchess import (
     NUM_ACTIONS,
     NUM_FEATURE_PLANES,
     NUM_PLANES,
+    NUM_TOKEN_CONTENTS,
     OBS_BYTES_LEN,
     START_FEN,
+    TOKEN_CONTENT_NAMES,
+    TOKEN_FIELD_NAMES,
+    TOKEN_FIELDS,
+    TOKEN_FORMAT_VERSION,
     WHITE,
     Belief,
     Engine,
@@ -43,7 +51,9 @@ from ._fogchess import (
     IllegalMoveError,
     Observation,
     Outcome,
+    Tokenizer,
     __version__,
+    decode_tokens,
     encode_batch,
     engine_help,
     engine_info,
@@ -51,6 +61,7 @@ from ._fogchess import (
     feature_plane_names,
     generate_games,
     num_feature_planes,
+    replay_games,
     stack_masks,
     stack_planes,
 )
@@ -76,8 +87,13 @@ __all__ = [
     "NUM_ACTIONS",
     "NUM_FEATURE_PLANES",
     "NUM_PLANES",
+    "NUM_TOKEN_CONTENTS",
     "OBS_BYTES_LEN",
     "START_FEN",
+    "TOKEN_CONTENT_NAMES",
+    "TOKEN_FIELD_NAMES",
+    "TOKEN_FIELDS",
+    "TOKEN_FORMAT_VERSION",
     "WHITE",
     "Belief",
     "CallableOpponent",
@@ -91,8 +107,10 @@ __all__ = [
     "Outcome",
     "RandomOpponent",
     "SingleAgentEnv",
+    "Tokenizer",
     "__version__",
     "as_opponent",
+    "decode_tokens",
     "encode_batch",
     "engine_help",
     "engine_info",
@@ -102,6 +120,7 @@ __all__ = [
     "num_feature_planes",
     "play_game",
     "render_observation",
+    "replay_games",
     "stack_masks",
     "stack_planes",
 ]

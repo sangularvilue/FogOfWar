@@ -22,6 +22,11 @@ FEATURES_VERSION: int  # 2
 FEATURE_VERSIONS: list[int]  # [1, 2]
 FEATURE_PLANE_NAMES: list[str]  # of the latest version
 DEFAULT_BELIEF_STATES: int  # 20000 (v2 feature-belief cap)
+TOKEN_FORMAT_VERSION: int  # 1 (Tokenizer)
+TOKEN_FIELDS: int  # 8 int32 columns per token row
+TOKEN_FIELD_NAMES: list[str]  # type, ply, square, content, promo, flags, ep, outcome
+TOKEN_CONTENT_NAMES: list[str]  # the 14 square-content classes
+NUM_TOKEN_CONTENTS: int  # 14
 __version__: str
 
 class IllegalMoveError(ValueError):
@@ -259,6 +264,30 @@ class FeatureEncoder:
     def color(self) -> Optional[int]: ...
     @property
     def ply(self) -> Optional[int]: ...
+
+class Tokenizer:
+    """Raw observation-stream tokens (python/fogchess/seq/README.md): reset(color),
+    then observe(obs) for every observation of that player; returns the new
+    tokens as int32 rows (k, TOKEN_FIELDS): changed squares, then one step row."""
+
+    def __init__(self, color: Optional[int] = None) -> None: ...
+    def reset(self, color: int) -> None: ...
+    def observe(self, obs: Observation) -> npt.NDArray[np.int32]: ...
+    def board(self) -> npt.NDArray[np.uint8]:
+        """Oriented square contents (8, 8) after the latest observation."""
+    @property
+    def color(self) -> Optional[int]: ...
+    @property
+    def observations(self) -> int: ...
+
+def decode_tokens(rows: npt.NDArray[np.int32], color: Optional[int] = None) -> list[Observation]:
+    """Every observation of a token stream, rebuilt exactly (inverse of Tokenizer)."""
+
+def replay_games(
+    actions: npt.NDArray[np.int64], offsets: npt.NDArray[np.int64], max_plies: Optional[int] = 300
+) -> dict[str, Any]:
+    """Replays games (move lists as mover-oriented actions) from the start:
+    both players' token streams, per-decision legal actions, belief labels."""
 
 def feature_plane_names(version: Optional[int] = None) -> list[str]: ...
 def num_feature_planes(version: Optional[int] = None) -> int: ...

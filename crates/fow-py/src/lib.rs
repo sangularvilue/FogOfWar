@@ -20,6 +20,7 @@
 //! | `generate_games` | parallel engine-vs-engine imitation data (GIL released) |
 //! | `engine_names`, `engine_help`, `engine_info` | the engines `Engine` / `generate_games` accept |
 //! | `Belief` | fow-belief tracker over one player's own observation stream; per-square marginals |
+//! | `Tokenizer`, `decode_tokens`, `replay_games` | fow-data raw observation-stream tokens (sequence models) and game replay for their training data |
 //! | `feature_plane_names`, `num_feature_planes` | plane names / count of a feature-set version |
 //! | `NUM_PLANES`, `NUM_ACTIONS`, `NUM_FEATURE_PLANES`, `FEATURES_VERSION`, `FEATURE_VERSIONS`, `FEATURE_PLANE_NAMES`, `DEFAULT_BELIEF_STATES`, `WHITE`, `BLACK`, `START_FEN` | constants (feature constants: the latest version, v2) |
 //!
@@ -39,6 +40,7 @@ mod features;
 mod game;
 mod observation;
 mod outcome;
+mod tokens;
 pub mod tensors;
 mod util;
 
@@ -49,6 +51,7 @@ pub use features::PyFeatureEncoder;
 pub use game::PyGame;
 pub use observation::{ascii_board, PyObservation};
 pub use outcome::PyOutcome;
+pub use tokens::PyTokenizer;
 pub use util::IllegalMoveError;
 
 use pyo3::prelude::*;
@@ -77,6 +80,14 @@ fn _fogchess(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("FEATURE_VERSIONS", fow_data::SUPPORTED_VERSIONS.to_vec())?;
     m.add("FEATURE_PLANE_NAMES", fow_data::PLANE_NAMES.to_vec())?;
     m.add("DEFAULT_BELIEF_STATES", fow_data::DEFAULT_BELIEF_STATES)?;
+    m.add_class::<PyTokenizer>()?;
+    m.add_function(wrap_pyfunction!(tokens::decode_tokens, m)?)?;
+    m.add_function(wrap_pyfunction!(tokens::replay_games, m)?)?;
+    m.add("TOKEN_FORMAT_VERSION", fow_data::TOKEN_FORMAT_VERSION)?;
+    m.add("TOKEN_FIELDS", fow_data::TOKEN_FIELDS)?;
+    m.add("TOKEN_FIELD_NAMES", fow_data::tokens::field::NAMES.to_vec())?;
+    m.add("TOKEN_CONTENT_NAMES", fow_data::tokens::content::NAMES.to_vec())?;
+    m.add("NUM_TOKEN_CONTENTS", fow_data::NUM_CONTENTS)?;
     m.add("NUM_PLANES", fow_core::NUM_PLANES)?;
     m.add("NUM_ACTIONS", fow_core::NUM_ACTIONS)?;
     m.add("WHITE", fow_core::Color::White.index())?;
