@@ -620,6 +620,7 @@ fn main() {
         temperature: 1.0,
         epsilon: eps_fit,
         weights: FeatureWeights::from_array(w_fit),
+        ..PriorConfig::default()
     };
 
     println!("\nfitted hand+T,eps: T = {t_fit:.4}, eps = {eps_t:.5}");

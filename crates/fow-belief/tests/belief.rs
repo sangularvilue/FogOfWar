@@ -761,3 +761,147 @@ fn rich_options_deterministic_across_thread_counts() {
         }
     }
 }
+
+// ------------------------------------------------------------- mixtures
+
+use fow_belief::{MixtureComponent, MixtureSpec, RichWeights, NUM_RICH, RICH_NAMES};
+
+fn leak_spec(comps: Vec<MixtureComponent>, floor: f64, rate: f64) -> &'static MixtureSpec {
+    Box::leak(Box::new(MixtureSpec {
+        components: Box::leak(comps.into_boxed_slice()),
+        floor,
+        rate,
+    }))
+}
+
+fn random_streams(seed: u64, mover: Mover, plies: u32) -> [Vec<Observation>; 2] {
+    let mut game = Game::new().with_max_plies(plies);
+    let mut rng = Rng::new(seed);
+    let mut streams: [Vec<Observation>; 2] = [vec![], vec![]];
+    for c in Color::ALL {
+        streams[c.index()].push(game.observation(c));
+    }
+    while !game.is_over() {
+        let side = game.side_to_move();
+        let m = pick(&game.observation(side), mover, &mut rng);
+        game.push(m).unwrap();
+        for c in Color::ALL {
+            streams[c.index()].push(game.observation(c));
+        }
+    }
+    streams
+}
+
+/// A mixture of identical components is exactly the single model (states
+/// and weights bit-identical, also through resampling and recovery), and
+/// its weights never move.
+#[test]
+fn mixture_of_identical_components_is_the_single_model() {
+    let w = RichWeights::default().0;
+    let comp = |name, weight| MixtureComponent {
+        name,
+        rich: w,
+        epsilon: 0.04,
+        weight,
+    };
+    let spec = leak_spec(vec![comp("a", 0.25), comp("b", 0.75)], 0.0, 1.0);
+    for (seed, max_states) in [(4u64, 3_000usize), (9, 50_000), (13, 40)] {
+        let streams = random_streams(seed, Mover::SemiGreedy, 70);
+        let base = BeliefConfig {
+            max_states,
+            max_parents: Some(max_states / 2 + 1),
+            lookback: 1,
+            seed: 5,
+            ..BeliefConfig::default()
+        };
+        let single = BeliefConfig {
+            prior: PriorConfig::rich(w, 0.04),
+            ..base.clone()
+        };
+        let mixed = BeliefConfig {
+            prior: PriorConfig::mixture(spec),
+            ..base.clone()
+        };
+        for me in Color::ALL {
+            let a = run_stream(&streams[me.index()], me, &single);
+            let b = run_stream(&streams[me.index()], me, &mixed);
+            assert_eq!(fingerprint(&a), fingerprint(&b), "seed {seed} {me:?}");
+            assert!(a.mixture_weights().is_empty());
+            let mw = b.mixture_weights();
+            assert_eq!(mw.len(), 2);
+            assert!((mw[0] - 0.25).abs() < 1e-12 && (mw[1] - 0.75).abs() < 1e-12);
+        }
+    }
+}
+
+/// The mixture moves towards the component that explains the observations:
+/// against a capturing opponent a capture-loving model gains weight over
+/// the uniform one, against a random mover it gains less. Deterministic
+/// for any thread count.
+#[test]
+fn mixture_adapts_and_is_deterministic() {
+    let mut greedy = [0.0; NUM_RICH];
+    let ix = |n: &str| RICH_NAMES.iter().position(|&x| x == n).unwrap();
+    greedy[ix("capture_value")] = 2.0;
+    greedy[ix("king_capture")] = 10.0;
+    greedy[ix("free_capture")] = 1.0;
+    let spec = leak_spec(
+        vec![
+            MixtureComponent {
+                name: "uniform",
+                rich: [0.0; NUM_RICH],
+                epsilon: 0.0,
+                weight: 0.5,
+            },
+            MixtureComponent {
+                name: "greedy",
+                rich: greedy,
+                epsilon: 0.02,
+                weight: 0.5,
+            },
+        ],
+        0.0,
+        1.0,
+    );
+    let c = BeliefConfig {
+        max_states: 20_000,
+        seed: 3,
+        prior: PriorConfig::mixture(spec),
+        parallel_threshold: 1,
+        ..BeliefConfig::default()
+    };
+    let mut mean = [0.0f64; 2];
+    let pool1 = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let pool4 = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    for (mi, mover) in [Mover::Random, Mover::SemiGreedy].into_iter().enumerate() {
+        for seed in 0..6u64 {
+            let streams = random_streams(100 + seed, mover, 60);
+            for me in Color::ALL {
+                let s = &streams[me.index()];
+                let a = pool1.install(|| run_stream(s, me, &c));
+                let b = pool4.install(|| run_stream(s, me, &c));
+                assert_eq!(fingerprint(&a), fingerprint(&b));
+                let (wa, wb) = (a.mixture_weights(), b.mixture_weights());
+                assert_eq!(
+                    wa.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    wb.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                );
+                assert!((wa.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+                mean[mi] += wa[1] / 12.0;
+            }
+        }
+    }
+    assert!(
+        mean[1] > mean[0] + 0.2,
+        "greedy-model weight vs random {:.3}, vs semi-greedy {:.3}",
+        mean[0],
+        mean[1]
+    );
+    assert!(mean[1] > 0.5, "{mean:?}");
+}

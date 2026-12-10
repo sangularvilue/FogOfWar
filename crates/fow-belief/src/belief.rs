@@ -231,6 +231,8 @@ struct Core {
     checkpoint: Option<Arc<Checkpoint>>,
     /// Lookback snapshots, oldest first (at most `cfg.lookback`).
     snapshots: VecDeque<Arc<Snapshot>>,
+    /// Mixture weights of a multi-component prior (empty otherwise).
+    mix: Vec<f64>,
     /// Wall-clock seconds of the last expansion / merge (informational).
     times: PhaseTimes,
 }
@@ -240,6 +242,7 @@ struct Checkpoint {
     states: Vec<Position>,
     weights: Vec<f64>,
     ply: u32,
+    mix: Vec<f64>,
 }
 
 /// A state set right before an opponent-ply expansion that resampled
@@ -253,6 +256,7 @@ struct Snapshot {
     next_obs: usize,
     /// `Core::resample_events` when taken.
     resample_events: u64,
+    mix: Vec<f64>,
 }
 
 /// Wall-clock breakdown of the last opponent-ply update (informational
@@ -363,10 +367,11 @@ impl Belief {
         prior: Arc<dyn MovePrior>,
     ) -> Self {
         let tracker = Tracker::new(me, &start);
+        let mix = initial_mix(prior.as_ref());
         let mut b = Belief {
             me,
             prior,
-            core: Core::new(start.clone(), 0),
+            core: Core::new(start.clone(), 0, mix),
             tracker,
             history: Vec::new(),
             replays_used: 0,
@@ -510,7 +515,10 @@ impl Belief {
     fn replay(&self, epoch: u64) -> (Option<Core>, u64) {
         let (mut core, after) = match &self.core.checkpoint {
             Some(cp) => (Core::from_checkpoint(cp, epoch), Some(cp.ply)),
-            None => (Core::new(self.start.clone(), epoch), None),
+            None => (
+                Core::new(self.start.clone(), epoch, initial_mix(self.prior.as_ref())),
+                None,
+            ),
         };
         let mut scratch = None;
         let caps = Caps::normal(&self.cfg);
@@ -700,6 +708,12 @@ impl Belief {
         &self.prior
     }
 
+    /// Current mixture weights of a multi-component prior (empty for a
+    /// single model; see [`MovePrior::num_components`]).
+    pub fn mixture_weights(&self) -> &[f64] {
+        &self.core.mix
+    }
+
     /// The public start position.
     pub fn start_position(&self) -> &Position {
         &self.start
@@ -809,8 +823,17 @@ fn classify(ply: u32, obs: &Observation) -> ObsKind {
     }
 }
 
+/// Initial mixture weights of `prior` (empty for a single model).
+fn initial_mix(prior: &dyn MovePrior) -> Vec<f64> {
+    if prior.num_components() > 1 {
+        prior.initial_weights()
+    } else {
+        Vec::new()
+    }
+}
+
 impl Core {
-    fn new(start: Position, epoch: u64) -> Self {
+    fn new(start: Position, epoch: u64, mix: Vec<f64>) -> Self {
         Core {
             states: vec![start],
             weights: vec![1.0],
@@ -821,6 +844,7 @@ impl Core {
             events_done: 0,
             checkpoint: None,
             snapshots: VecDeque::new(),
+            mix,
             times: PhaseTimes::default(),
         }
     }
@@ -836,6 +860,7 @@ impl Core {
             events_done: 0,
             checkpoint: Some(cp.clone()),
             snapshots: VecDeque::new(),
+            mix: cp.mix.clone(),
             times: PhaseTimes::default(),
         }
     }
@@ -858,6 +883,7 @@ impl Core {
             events_done: 0,
             checkpoint,
             snapshots: older,
+            mix: snap.mix.clone(),
             times: PhaseTimes::default(),
         }
     }
@@ -977,6 +1003,7 @@ impl Core {
                 let snap = cfg.lookback > 0;
                 let snap_events = self.resample_events;
                 let snap_status = self.status;
+                let mix_before = self.mix.clone();
                 let (mut states, mut weights) = (states, weights);
                 let mut cp = None;
                 // The uncapped set, kept for the snapshot when the parent
@@ -989,6 +1016,7 @@ impl Core {
                                 states: states.clone(),
                                 weights: weights.clone(),
                                 ply: self.ply,
+                                mix: mix_before.clone(),
                             });
                         }
                         if snap {
@@ -1010,6 +1038,7 @@ impl Core {
                         states: fs,
                         weights: fw,
                         ply: self.ply,
+                        mix: mix_before.clone(),
                     });
                 }
                 if let Some(cp) = cp {
@@ -1026,6 +1055,7 @@ impl Core {
                         status: snap_status,
                         next_obs: pos,
                         resample_events: snap_events,
+                        mix: mix_before,
                     }));
                     while self.snapshots.len() > cfg.lookback {
                         self.snapshots.pop_front();
@@ -1069,7 +1099,10 @@ impl Core {
         prior: &dyn MovePrior,
         max_states: usize,
     ) -> (Vec<Position>, Vec<f64>, ExpandCounts) {
+        let mix = self.mix.clone();
         let mut ctx = ExpandCtx::new(obs, prior);
+        ctx.mix = &mix;
+        let mut mass = vec![0.0f64; mix.len()];
         let enemy = !obs.observer;
         // Exact 128-bit keys unless some parent has more than 16 enemy
         // pieces (possible only from exotic start FENs).
@@ -1116,6 +1149,9 @@ impl Core {
             base += sp.len();
             for b in batches {
                 counts.add(&b.counts);
+                for (m, x) in mass.iter_mut().zip(&b.mass) {
+                    *m += x;
+                }
                 if !b.entries.is_empty() {
                     n_entries += b.entries.len();
                     parts.push(b.entries);
@@ -1138,6 +1174,9 @@ impl Core {
             expand: t0.elapsed().as_secs_f64() - t_merge,
             merge: t_merge,
         };
+        if mix.len() > 1 {
+            prior.adapt_weights(&mut self.mix, &mass);
+        }
         (s, w, counts)
     }
 

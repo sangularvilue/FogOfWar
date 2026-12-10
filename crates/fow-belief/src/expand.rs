@@ -94,6 +94,9 @@ impl ExpandCounts {
 pub struct Batch {
     pub entries: Vec<Entry>,
     pub counts: ExpandCounts,
+    /// Mixture priors: `mass[k]` = Σ over parents of weight × Σ over the
+    /// consistent moves of π_k (empty for a single-model prior).
+    pub mass: Vec<f64>,
 }
 
 /// Everything needed to expand parents against one observation.
@@ -106,6 +109,9 @@ pub struct ExpandCtx<'a> {
     ev_board: [u8; 64],
     own_occ: Bitboard,
     pub prior: &'a dyn MovePrior,
+    /// Current mixture weights when `prior` has several components (empty
+    /// otherwise; see [`MovePrior::num_components`]).
+    pub mix: &'a [f64],
     /// Key stored in the entries ([`KeyKind::Exact`] requires every parent
     /// to have at most 16 enemy pieces).
     pub key_kind: KeyKind,
@@ -148,6 +154,7 @@ impl<'a> ExpandCtx<'a> {
             ev_board,
             own_occ: obs.own_occupancy(),
             prior,
+            mix: &[],
             key_kind: KeyKind::Exact,
             naive: false,
             fast: true,
@@ -308,7 +315,22 @@ impl<'a> ExpandCtx<'a> {
             return;
         }
         out.counts.consistent += kept.len() as u64;
-        if self.prior.is_uniform() {
+        let k = self.mix.len();
+        if k > 1 {
+            self.prior.component_probs(parent, &moves, probs);
+            let n = moves.len();
+            if out.mass.len() < k {
+                out.mass.resize(k, 0.0);
+            }
+            for (c, m) in out.mass.iter_mut().enumerate().take(k) {
+                let row = &probs[c * n..(c + 1) * n];
+                *m += w * kept.iter().map(|&(i, _)| row[i]).sum::<f64>();
+            }
+            for (i, h) in kept.drain(..) {
+                let p: f64 = (0..k).map(|c| self.mix[c] * probs[c * n + i]).sum();
+                out.entries.push(Entry::child(h, gi, i, moves[i], w * p));
+            }
+        } else if self.prior.is_uniform() {
             let p = w / moves.len() as f64;
             for (i, h) in kept.drain(..) {
                 out.entries.push(Entry::child(h, gi, i, moves[i], p));

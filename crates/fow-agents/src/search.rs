@@ -57,7 +57,7 @@ engine_config! {
         replays: u32 = 0, "belief replays per game after the (sampled) belief lost every state (0 = constraint sampling only)";
         parents: usize = 50000, "belief max_parents: parents beyond this are resampled away before an opponent-ply expansion, after our own observation filtered them (0 = states)";
         lookback: usize = 1, "belief lookback: state sets kept from before the last resamplings; when P empties it is regrown from them with the stored observations (0 = off)";
-        prior: PriorChoice = PriorChoice::Fitted, "opponent model in the belief: uniform|softmax|fitted";
+        prior: PriorChoice = PriorChoice::Fitted, "opponent model in the belief: uniform|softmax|fitted|refit|rich|adapt";
         mix: f32 = 0.0, "uniform mixing weight";
         threads: usize = 1, "worker threads for the world searches (results identical for any value)";
         ttmb: usize = 4, "transposition table MiB per worker";

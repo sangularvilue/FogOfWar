@@ -143,6 +143,13 @@ mod tests {
         assert!(make_agent("search:nope=1").is_err());
         assert!(make_agent("search:prior=bogus").is_err());
         assert!(make_agent("search:prior=fitted,worlds=8").is_ok());
+        for p in ["refit", "rich", "adapt"] {
+            for e in ["bayes", "search", "issearch"] {
+                let a = make_agent(&format!("{e}:prior={p}")).unwrap();
+                assert!(a.name().contains(&format!("prior={p}")), "{}", a.name());
+                assert_eq!(make_agent(&a.name()).unwrap().name(), a.name());
+            }
+        }
         let h = agent_specs_help();
         for e in engines() {
             assert!(h.contains(e.name));
