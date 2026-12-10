@@ -8,3 +8,7 @@ description = "NN feature encoding and training-data generation for Fog of War c
 [dependencies]
 fow-core = { path = "../fow-core" }
 fow-engine = { path = "../fow-engine" }
+fow-belief = { path = "../fow-belief" }
+# Only for the fitted opponent prior of the feature belief (presets::fitted).
+fow-agents = { path = "../fow-agents" }
+rayon = "1"

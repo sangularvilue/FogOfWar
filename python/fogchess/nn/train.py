@@ -10,7 +10,10 @@ Losses (per batch mean):
 * policy: soft-target cross-entropy between the teacher's policy and the
   softmax of the network's logits **restricted to the legal actions**;
 * value: cross-entropy of the (win, draw, loss) head vs the final result
-  from the mover's point of view;
+  from the mover's point of view — or, with ``--value-blend λ``, vs
+  ``(1 − λ)·onehot(result) + λ·(v, 0, 1 − v)`` where ``v`` is the teacher's
+  own value estimate (``AgentInfo.value`` of E4/E5; records without one keep
+  the result);
 * belief: cross-entropy of the 7-way per-square head vs the true board,
   **only on squares the mover cannot see** (weight ``--belief-weight``).
 
@@ -19,7 +22,12 @@ agreement (the net's best legal move is one of the teacher's best moves),
 agreement with the move actually played, value accuracy, belief accuracy on
 hidden squares vs the "predict empty" baseline, and recall of hidden enemy
 pieces. Train/val are split by game. Checkpoints (``last.pt``, ``best.pt`` by
-validation loss) contain the model config, feature version and arguments.
+validation loss) contain the model config, the feature set (version, plane
+count, belief cap: ``NNAgent`` rebuilds the matching encoder from it) and the
+arguments.
+
+Feature sets: ``--features 1`` on v2 data trains on the first 32 planes
+(exactly v1), so v1 and v2 networks can be compared on the same decisions.
 """
 
 from __future__ import annotations
@@ -40,7 +48,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .. import FEATURES_VERSION
+from .. import FEATURE_VERSIONS
 from .data import FogData, collate, iterate_batches, load_data, to_torch
 from .model import FogNet, ModelConfig, count_parameters
 
@@ -139,7 +147,10 @@ def compute_losses(
     logp = masked_log_softmax(out["policy"], mask)
     target = batch["policy_target"]
     policy = -(target * logp.masked_fill(~mask, 0.0)).sum(1).mean()
-    value = F.cross_entropy(out["value"].float(), batch["value_target"])
+    if "value_soft" in batch:
+        value = -(batch["value_soft"] * torch.log_softmax(out["value"].float(), dim=1)).sum(1).mean()
+    else:
+        value = F.cross_entropy(out["value"].float(), batch["value_target"])
     bce = F.cross_entropy(out["belief"].float(), batch["belief_target"], reduction="none")
     bmask = batch["belief_mask"].float()
     belief = (bce * bmask).sum() / bmask.sum().clamp_min(1.0)
@@ -208,6 +219,7 @@ def evaluate(
     amp: Optional[Amp] = None,
     belief_weight: float = 0.5,
     value_weight: float = 1.0,
+    value_blend: float = 0.0,
 ) -> Dict[str, float]:
     """Mean losses and metrics over records ``idx``."""
     was_training = model.training
@@ -215,7 +227,7 @@ def evaluate(
     amp = amp or Amp()
     sums: Dict[str, float] = {}
     for bidx in iterate_batches(idx, batch_size, shuffle=False, drop_last=False):
-        b = to_torch(collate(data, bidx), device)
+        b = to_torch(collate(data, bidx, value_blend), device)
         with amp.context(device):
             out = model(b["planes"])
         losses = compute_losses(out, b, belief_weight, value_weight)
@@ -235,12 +247,19 @@ def evaluate(
 
 def save_checkpoint(path: Path, model: FogNet, extra: Dict[str, Any]) -> None:
     state = {k: v.detach().to("cpu") for k, v in model.state_dict().items()}
+    cfg = model.config
     ckpt = {
         "format": CHECKPOINT_FORMAT,
         "version": CHECKPOINT_VERSION,
-        "model_config": model.config.to_dict(),
-        "features_version": model.config.features_version,
-        "num_planes": model.config.in_planes,
+        "model_config": cfg.to_dict(),
+        "features_version": cfg.features_version,
+        "num_planes": cfg.in_planes,
+        # Everything NNAgent needs to rebuild the training-time encoder.
+        "features": {
+            "version": cfg.features_version,
+            "num_planes": cfg.in_planes,
+            "belief_states": cfg.belief_states,
+        },
         "state_dict": state,
         **extra,
     }
@@ -312,6 +331,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="time budget (hard stop); alone, the cosine schedule runs on wall-clock time")
     p.add_argument("--belief-weight", type=float, default=0.5)
     p.add_argument("--value-weight", type=float, default=1.0)
+    p.add_argument("--value-blend", type=float, default=0.0,
+                   help="value target = (1-λ)·result + λ·teacher value estimate (0 = result only)")
+    p.add_argument("--features", type=int, default=None, choices=list(FEATURE_VERSIONS),
+                   help="feature set to train on (default: the data's; 1 on v2 data = first 32 planes)")
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--val-frac", type=float, default=0.05, help="fraction of games held out")
     p.add_argument("--val-max", type=int, default=20000, help="max validation records per evaluation")
@@ -341,10 +364,12 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
             print(line, flush=True)
 
     t_load = time.time()
-    data = load_data(args.data, max_games=args.max_games)
-    if data.features_version != FEATURES_VERSION:
+    if not 0.0 <= args.value_blend <= 1.0:
+        raise SystemExit("--value-blend must be in [0, 1]")
+    data = load_data(args.data, max_games=args.max_games, features_version=args.features)
+    if data.features_version not in FEATURE_VERSIONS:
         raise SystemExit(
-            f"data has feature version {data.features_version}, this fogchess build computes {FEATURES_VERSION}"
+            f"data has feature version {data.features_version}; this fogchess build computes {list(FEATURE_VERSIONS)}"
         )
     train_idx, val_idx = data.split_by_game(args.val_frac, seed=args.seed)
     rng = np.random.default_rng(args.seed + 1)
@@ -358,6 +383,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         blocks=args.blocks,
         se_ratio=args.se_ratio,
         features_version=data.features_version,
+        belief_states=data.belief_states,
     )
     model = FogNet(cfg).to(device)
     n_params = count_parameters(model)
@@ -401,6 +427,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
         "train_records": int(train_idx.size),
         "val_records": int(val_idx.size),
         "specs": data.specs,
+        "features": data.feature_config(),
         "args": vars(args),
         "load_seconds": time.time() - t_load,
         "torch": torch.__version__,
@@ -409,11 +436,12 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     log(
         header,
         f"[train] {len(data):,} records / {data.num_games:,} games ({train_idx.size:,} train, {val_idx.size:,} val) "
+        f"| features v{data.features_version} ({data.num_planes} planes) "
         f"| model {args.blocks}x{args.channels} {n_params / 1e6:.2f}M params | device {device} | amp {amp.describe()}",
     )
 
     batches = iterate_batches(train_idx, args.batch_size, shuffle=True, seed=args.seed)
-    pre = Prefetcher(batches, lambda idx: collate(data, idx))
+    pre = Prefetcher(batches, lambda idx: collate(data, idx, args.value_blend))
     model.train()
     best = math.inf
     step = 0
@@ -435,7 +463,7 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     def run_eval() -> Dict[str, Any]:
         nonlocal best, eval_seconds
         te = time.time()
-        m = evaluate(model, data, val_idx, device, 512, amp, args.belief_weight, args.value_weight)
+        m = evaluate(model, data, val_idx, device, 512, amp, args.belief_weight, args.value_weight, args.value_blend)
         eval_seconds += time.time() - te
         m.update(step=step, elapsed=time.time() - t0, type="val")
         history.append(m)

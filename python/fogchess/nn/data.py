@@ -13,11 +13,16 @@ uint8 (N, C, 8, 8), ``action`` int16, CSR ``legal_offsets`` int64 (N+1) /
 ``random_move`` uint8; per game ``game_index``, ``game_white``,
 ``game_black``, ``game_result``, ``game_reason``, ``game_plies``.
 ``meta.json`` records the format and feature versions, the plane count and
-names, the teacher specs (``teacher`` indexes ``specs``), the generation
-arguments, per-shard counts and throughput.
+names, the feature-belief cap (``belief_states``, v2), the teacher specs
+(``teacher`` indexes ``specs``), the generation arguments, per-shard counts
+and throughput.
 
 The network's inputs are only ``planes``; ``hidden_label`` / ``hidden_mask``
 are labels for the belief head (the true board — never an input).
+
+Feature versions: v2 planes (41) start with the 32 v1 planes, so
+``load_data(..., features_version=1)`` on v2 data keeps only the first 32
+planes — a v1 network trained on exactly the same decisions.
 """
 
 from __future__ import annotations
@@ -30,7 +35,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from .. import FEATURE_PLANE_NAMES, NUM_ACTIONS
+from .. import NUM_ACTIONS, feature_plane_names, num_feature_planes
 
 FORMAT = "fogchess-imitation"
 FORMAT_VERSION = 1
@@ -79,12 +84,15 @@ def save_shard(path: PathLike, records: Dict[str, Any]) -> int:
 
 def base_meta(records: Dict[str, Any], args: Dict[str, Any]) -> Dict[str, Any]:
     """``meta.json`` skeleton from a ``generate_games`` result."""
+    version = int(records["features_version"])
     return {
         "format": FORMAT,
         "format_version": FORMAT_VERSION,
-        "features_version": int(records["features_version"]),
+        "features_version": version,
         "num_planes": int(records["num_planes"]),
-        "plane_names": list(FEATURE_PLANE_NAMES),
+        "plane_names": list(feature_plane_names(version)),
+        "belief_states": records.get("belief_states"),
+        "feature_id": records.get("feature_id", f"v{version}"),
         "specs": list(records["specs"]),
         "agent_names": list(records["agent_names"]),
         "args": args,
@@ -139,6 +147,17 @@ class FogData:
     num_planes: int
     features_version: int
     meta: List[Dict[str, Any]] = field(default_factory=list)
+    #: v2: cap of the feature belief the planes were computed with (None for v1).
+    belief_states: Optional[int] = None
+
+    def feature_config(self) -> Dict[str, Any]:
+        """``{"version", "num_planes", "belief_states"}`` — what a checkpoint
+        records to rebuild the matching :class:`fogchess.FeatureEncoder`."""
+        return {
+            "version": int(self.features_version),
+            "num_planes": int(self.num_planes),
+            "belief_states": None if self.belief_states is None else int(self.belief_states),
+        }
 
     def __len__(self) -> int:
         return int(self.action.shape[0])
@@ -182,26 +201,39 @@ def load_data(
     directories: Union[PathLike, Sequence[PathLike]],
     max_records: Optional[int] = None,
     max_games: Optional[int] = None,
+    features_version: Optional[int] = None,
 ) -> FogData:
     """Loads every shard of one or more directories into a :class:`FogData`.
 
     ``max_games`` keeps the first that many games (whole games, shard
-    order); ``max_records`` then truncates to that many records."""
+    order); ``max_records`` then truncates to that many records.
+    ``features_version=1`` on v2 data keeps the first 32 planes (exactly the
+    v1 features); None keeps the data's version."""
     if isinstance(directories, (str, os.PathLike)):
         directories = [directories]
     specs: List[str] = []
     chunks: List[Dict[str, np.ndarray]] = []
     metas: List[Dict[str, Any]] = []
     num_planes = fver = None
+    belief_states: Optional[int] = None
+    keep: Optional[int] = None
+    first_key = None
     n_games = n_records = 0
     game_base = 0
     for d in map(Path, directories):
         meta = read_meta(d)
         metas.append(meta)
-        if num_planes is None:
-            num_planes, fver = meta["num_planes"], meta["features_version"]
-        elif (num_planes, fver) != (meta["num_planes"], meta["features_version"]):
-            raise ValueError(f"{d}: feature planes differ from the first directory")
+        key = (meta["num_planes"], meta["features_version"], meta.get("belief_states"))
+        if first_key is None:
+            first_key = key
+            num_planes, fver, belief_states = key
+            if features_version is not None and int(features_version) != int(fver):
+                if not (int(features_version) == 1 and int(fver) == 2):
+                    raise ValueError(f"{d}: cannot derive feature version {features_version} from v{fver} data")
+                keep = num_feature_planes(1)
+                num_planes, fver, belief_states = keep, 1, None
+        elif key != first_key:
+            raise ValueError(f"{d}: feature planes {key} differ from the first directory's {first_key}")
         remap = np.array([_index_of(specs, s) for s in meta["specs"]], dtype=np.uint8)
         top = -1
         for f in _shard_files(d, meta):
@@ -211,6 +243,8 @@ def load_data(
                 break
             with np.load(f) as z:
                 arr = {k: z[k] for k in RECORD_KEYS}
+            if keep is not None:
+                arr["planes"] = np.ascontiguousarray(arr["planes"][:, :keep])
             games = unique_in_order(arr["game"])
             if max_games is not None and n_games + games.size > max_games:
                 games = games[: max_games - n_games]
@@ -243,6 +277,7 @@ def load_data(
         num_planes=int(num_planes),
         features_version=int(fver),
         meta=metas,
+        belief_states=None if belief_states is None else int(belief_states),
     )
 
 
@@ -292,7 +327,23 @@ def unpack_mask(hidden_mask: np.ndarray) -> np.ndarray:
     return np.unpackbits(b, axis=1, bitorder="little").reshape(-1, 8, 8).astype(bool)
 
 
-def collate(data: FogData, idx: np.ndarray) -> Dict[str, np.ndarray]:
+def value_soft_target(outcome: np.ndarray, teacher_value: np.ndarray, blend: float) -> np.ndarray:
+    """Soft (win, draw, loss) targets ``(1 − blend) · onehot(outcome) +
+    blend · (v, 0, 1 − v)`` with ``v`` the teacher's value estimate (its win
+    probability for the mover, ``AgentInfo.value``); records without an
+    estimate (NaN, e.g. heuristic teachers) keep the one-hot outcome."""
+    cls = 1 - outcome.astype(np.int64)
+    soft = np.eye(3, dtype=np.float32)[cls]
+    v = np.asarray(teacher_value, dtype=np.float32)
+    ok = np.isfinite(v)
+    if blend > 0 and ok.any():
+        vv = np.clip(v[ok], 0.0, 1.0)
+        tv = np.stack([vv, np.zeros_like(vv), 1.0 - vv], axis=1)
+        soft[ok] = (1.0 - blend) * soft[ok] + blend * tv
+    return soft
+
+
+def collate(data: FogData, idx: np.ndarray, value_blend: float = 0.0) -> Dict[str, np.ndarray]:
     """A batch as numpy arrays:
 
     * ``planes`` uint8 (B, C, 8, 8) — the only network input,
@@ -300,6 +351,9 @@ def collate(data: FogData, idx: np.ndarray) -> Dict[str, np.ndarray]:
     * ``legal_mask`` bool (B, 4672),
     * ``action`` int64 (B,) — the move actually played,
     * ``value_target`` int64 (B,) — 0 win / 1 draw / 2 loss for the mover,
+    * ``value_soft`` float32 (B, 3) — only if ``value_blend > 0``: the
+      outcome blended with the teacher's value estimate
+      (:func:`value_soft_target`),
     * ``belief_target`` int64 (B, 8, 8) — 0 empty/own, 1–6 enemy P..K,
     * ``belief_mask`` bool (B, 8, 8) — squares not visible to the mover.
     """
@@ -314,7 +368,7 @@ def collate(data: FogData, idx: np.ndarray) -> Dict[str, np.ndarray]:
     mask = np.zeros((b, NUM_ACTIONS), bool)
     target[rows, cols] = data.legal_probs[pos]
     mask[rows, cols] = True
-    return {
+    out = {
         "planes": data.planes[idx],
         "policy_target": target,
         "legal_mask": mask,
@@ -323,6 +377,9 @@ def collate(data: FogData, idx: np.ndarray) -> Dict[str, np.ndarray]:
         "belief_target": data.hidden_label[idx].astype(np.int64),
         "belief_mask": unpack_mask(data.hidden_mask[idx]),
     }
+    if value_blend > 0:
+        out["value_soft"] = value_soft_target(data.outcome[idx], data.value[idx], value_blend)
+    return out
 
 
 def iterate_batches(
@@ -409,5 +466,6 @@ __all__ = [
     "shard_name",
     "to_torch",
     "unpack_mask",
+    "value_soft_target",
     "write_meta",
 ]

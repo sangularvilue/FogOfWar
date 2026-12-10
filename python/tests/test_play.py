@@ -27,6 +27,8 @@ from fogchess.play.session import GameSession, san
 
 REPO = Path(__file__).resolve().parents[2]
 CHECKPOINT = REPO / "models" / "starter-imitation-6x64" / "best.pt"
+#: Every network shipped in the repository (v1 and v2 feature sets).
+SHIPPED = sorted((REPO / "models").glob("*/best.pt"))
 
 
 def _has_torch() -> bool:
@@ -504,10 +506,14 @@ def test_prefs_roundtrip(client, tmp_path):
     assert client.ok("/api/catalog")["prefs"]["theme"] == "dark"
 
 
-@pytest.mark.skipif(not (_has_torch() and CHECKPOINT.exists()), reason="needs torch and models/starter-imitation-6x64/best.pt")
-def test_network_opponent(client, server):
+@pytest.mark.skipif(not (_has_torch() and SHIPPED), reason="needs torch and a network in models/*/best.pt")
+@pytest.mark.parametrize("name", [p.parent.name for p in SHIPPED] or ["none"])
+def test_network_opponent(client, server, name):
+    """Every shipped network (whatever its feature version: NNAgent builds
+    the matching encoder from the checkpoint) plays through the API."""
     cat = client.ok("/api/catalog")
-    net = next(n for n in cat["networks"] if n["name"] == "starter-imitation-6x64")
+    net = next(n for n in cat["networks"] if n["name"] == name)
+    assert "features v" in net["summary"]
     st = client.wait_turn(client.new({"kind": "nn", "id": net["id"], "temperature": 0}, "black"))
     assert st["opponent"]["kind"] == "nn" and st["opponent"]["device"] in ("cpu", "mps", "cuda")
     rng = random.Random(1)

@@ -1,4 +1,4 @@
-# NN input features (`fow-data::features`, version 1)
+# NN input features (`fow-data::features`, versions 1 and 2)
 
 The network input for Fog of War chess is computed by
 `fow_data::features::FeatureEncoder` — one Rust implementation used both when
@@ -7,6 +7,19 @@ training data is generated (`fow_data::datagen`, Python
 `fogchess.FeatureEncoder` inside `fogchess.nn.NNAgent`). There is no Python
 re-implementation, hence no train/serve skew.
 
+| version | planes | content |
+|---|---|---|
+| 1 | 32 | current observation, memory of fogged enemy pieces, material, staleness (below) |
+| **2** (default) | 41 | the 32 v1 planes **+ 9 belief planes**: a `fow_belief::Belief` run on the player's own observation stream — P(enemy P..K on the square), P(empty), belief log-size, belief status |
+
+Both versions stay selectable (`FeatureConfig` / Python
+`FeatureEncoder(version=1|2, belief_states=N)`); data shards and
+checkpoints record the version, the plane count and (v2) the belief cap,
+and `NNAgent` (hence the GUI) builds the matching encoder from the
+checkpoint, so v1 and v2 networks both keep working. The first 32 v2
+planes are bit-identical to v1: `train.py --features 1` on v2 data trains a
+v1 network on exactly the same decisions.
+
 ## Information isolation
 
 * The encoder is stateful and is fed **only the player's own
@@ -14,12 +27,15 @@ re-implementation, hence no train/serve skew.
   start observation and for the observation after *every* ply (own plies
   included — the observation right after one's own move carries
   information).
-* Its output is a pure function of that stream. This is tested with the
-  engine's anti-cheat harness (`crates/fow-data/tests/anticheat.rs`: an
-  agent whose policy is a hash of the planes passes; a deliberately
-  peeking extra-plane provider is caught) and in Python
-  (`python/tests/test_features.py`: identical observation streams from
-  different hidden states give bit-identical planes).
+* Its output is a pure function of that stream — for v2 too: the belief
+  tracker behind planes 32–40 is fed the same observations and nothing
+  else, and its random choices (resampling at the cap, recovery) use a
+  constant seed. This is tested with the engine's anti-cheat harness
+  (`crates/fow-data/tests/anticheat.rs`, v1 and v2: an agent whose policy
+  is a hash of the planes passes; a deliberately peeking extra-plane
+  provider is caught on top of v1 and of v2) and in Python
+  (`python/tests/test_features.py`, v1 and v2: identical observation
+  streams from different hidden states give bit-identical planes).
 * The true board appears only as a **label** (`hidden_label`,
   `hidden_mask`) written by the data generator for the belief head.
 
@@ -87,19 +103,62 @@ Definitions:
   move ago" from "never seen"; complements the remembered-piece planes,
   which only track pieces.
 
-## Versioning and the v2 hook
+## v2: belief planes (32–40)
 
-`FEATURES_VERSION = 1`, `NUM_FEATURE_PLANES = 32` (Rust:
-`fow_data::{FEATURES_VERSION, NUM_FEATURE_PLANES, PLANE_NAMES}`, Python:
-`fogchess.{FEATURES_VERSION, NUM_FEATURE_PLANES, FEATURE_PLANE_NAMES}`).
-Any change to the planes must bump the version. Data shards
-(`meta.json`) and checkpoints record `features_version` and the plane
-count; `train.py` refuses data and `NNAgent` refuses checkpoints that do
-not match the running build.
+v2 appends 9 planes to the 32 above (`fow_data::belief_planes::BeliefPlanes`,
+the built-in `ExtraPlanes` provider):
 
-Extra planes (planned v2: per-square marginals `P(enemy kind k on sq)` of a
-belief tracker, possibly its entropy / log-size) plug in through
-`fow_data::ExtraPlanes`:
+| plane | name | value |
+|---|---|---|
+| 32–37 | `belief_*` | P(enemy P, N, B, R, Q, K on the square) under the belief |
+| 38 | `belief_empty` | P(square empty) — the seven planes 32–38 sum to 1 on every square without an own piece and are 0 on own pieces; 0/1 on visible squares |
+| 39 | `belief_log_size` | constant: `min(ln |P| / ln 10⁶, 1)`, `|P|` = positions held (cap-independent normaliser) |
+| 40 | `belief_status` | constant: 1 exact (P is the information set), 0.5 sampled (the cap was hit; unbiased sample), 0 approximate (rebuilt by constraint sampling after losing every state) |
+
+The v2 belief: `fow_belief::Belief` with `max_states = belief_states`
+(default `DEFAULT_BELIEF_STATES = 20 000`; resampled to half beyond the
+cap), the fitted opponent prior of E4/E5 (`fow_agents::presets::fitted`),
+no replays, constant seed. Cost: ~1–2 ms per ply at the default cap in
+E4/E5 games (one opponent-ply expansion per ply; marginals are computed
+only when planes are requested). The final observation of a game is not
+tracked (no decision follows). The tracker assumes the standard initial
+position; from a FEN start it degrades to "approximate" (constraint
+sampling).
+
+Caveats: the v2 values depend on the `fow-belief` implementation and on
+the fitted prior. Changes there (e.g. a better belief) shift the inputs of
+already-trained v2 networks slightly — usually towards more accurate
+marginals, but regenerate data / retrain after major belief changes for an
+exact match. The belief cap is part of the feature definition; `NNAgent`
+uses the cap recorded in the checkpoint (`belief_states=` overrides it).
+
+## Versioning and the extension hook
+
+`FEATURES_VERSION = 2` (the latest; the default of `FeatureEncoder::new`
+and `FeatureConfig::default`), `SUPPORTED_VERSIONS = [1, 2]`,
+`NUM_V1_PLANES = 32`, `NUM_V2_PLANES = NUM_FEATURE_PLANES = 41` (Rust:
+`fow_data::{FEATURES_VERSION, SUPPORTED_VERSIONS, NUM_FEATURE_PLANES,
+PLANE_NAMES, V1_PLANE_NAMES, num_planes_of, plane_names_of, FeatureConfig,
+DEFAULT_BELIEF_STATES}`; Python: `fogchess.{FEATURES_VERSION,
+FEATURE_VERSIONS, NUM_FEATURE_PLANES, FEATURE_PLANE_NAMES,
+DEFAULT_BELIEF_STATES, feature_plane_names(v), num_feature_planes(v)}` —
+the constants describe the latest version). Any change to the planes must
+bump the version and keep the old ones selectable. Data shards
+(`meta.json`: `features_version`, `num_planes`, `plane_names`,
+`belief_states`, `feature_id`) and checkpoints (`features: {version,
+num_planes, belief_states}`) record the feature set; `train.py` refuses
+data and `NNAgent` refuses checkpoints of versions the running build
+cannot compute.
+
+```rust
+let enc = FeatureEncoder::new(Color::White);                         // v2, 41 planes, cap 20 000
+let enc = FeatureEncoder::v1(Color::White);                          // v1, 32 planes
+let enc = FeatureEncoder::with_config(c, &FeatureConfig::v2(50_000)); // v2 with another belief cap
+enc.version_id();  // "v1" / "v2";  enc.belief() -> Option<&Belief> (diagnostics)
+```
+
+Further planes plug in through `fow_data::ExtraPlanes` (the v2 belief
+planes are its built-in provider):
 
 ```rust
 pub trait ExtraPlanes: Send {
@@ -109,15 +168,19 @@ pub trait ExtraPlanes: Send {
     fn observe(&mut self, obs: &Observation);   // the same stream as the encoder
     fn write_planes(&self, out: &mut [f32]);    // num_planes*64 values in [0,1], plane*64 + orient(sq)
 }
-let enc = FeatureEncoder::new(color).with_extra(Box::new(provider));
+let enc = FeatureEncoder::v1(color).with_extra(Box::new(provider));
 // enc.num_planes() == 32 + provider.num_planes(); enc.version_id() == "v1+<id>"
 ```
 
-The extra planes are appended after plane 31. To generate data with them,
-call `fow_data::generate_with(cfg, agent_factory, &|c| FeatureEncoder::new(c)
-.with_extra(...))`; to play, expose the same encoder construction in
-`crates/fow-py/src/features.rs`. When the v2 set becomes the default, bump
-`FEATURES_VERSION` to 2 and record the extra id in the metadata. A belief
-tracker used by the teacher (E4/E5) and one used for features should be the
-same object (or at least the same code and seed) to avoid computing it
-twice per decision.
+Extra planes are appended after the planes of the version. To generate
+data with them, call `fow_data::generate_with(cfg, agent_factory, &|c|
+FeatureEncoder::with_config(c, &cfg.features).with_extra(...))`; to play,
+expose the same encoder construction in `crates/fow-py/src/features.rs`;
+make them a new version once they become the default.
+
+The teachers' beliefs (E4/E5) and the feature belief are separate objects
+(the `Agent` trait does not expose an engine's belief), so a v2 decision
+with an E4/E5 teacher tracks two beliefs. The feature belief uses a
+smaller cap (20k vs the engines' 30k–100k): v2 costs ~17% more
+data-generation time than v1 with E5/E4 teachers (same 20 games, one
+thread: 31.7 s vs 27.1 s).

@@ -1,5 +1,5 @@
 //! NN input features computed from one player's observation stream
-//! ([`FeatureEncoder`], version [`FEATURES_VERSION`]).
+//! ([`FeatureEncoder`]; versions 1 and 2, default [`FEATURES_VERSION`] = 2).
 //!
 //! **Information isolation.** The encoder is fed nothing but the player's own
 //! [`Observation`]s, in order (the start observation and one after every
@@ -12,7 +12,8 @@
 //! `plane * 64 + sq'` with `sq' = orient(sq, observer)` — the orientation of
 //! [`fow_core::encode`] (rank 0 = the observer's back rank, files never
 //! mirrored). The v1 planes ([`plane`] has the indices, `docs/FEATURES.md`
-//! the rationale):
+//! the rationale) — v2 = these 32 planes followed by the 9 belief planes of
+//! [`crate::belief_planes`] (planes 32–40):
 //!
 //! | planes | content |
 //! |---|---|
@@ -24,6 +25,7 @@
 //! | 29 | constant: `min(ply / 300, 1)` |
 //! | 30 | constant: upper bound on enemy pawns that may have promoted, `/ 8` |
 //! | 31 | staleness of fogged squares: `DECAY^age` since the square was last visible (0 if never) |
+//! | 32–40 | **v2 only**: belief marginals P(enemy P..K / empty on sq), belief log-size, belief status ([`crate::belief_planes`]) |
 //!
 //! `age` is measured in opponent moves: `(ply_now − ply_then + 1) / 2`
 //! (integer division), i.e. how many times the opponent has moved since.
@@ -34,28 +36,47 @@
 //! `planes[24+k] · initial_k + planes[30] · 8`; for pawns it is
 //! `planes[24] · 8`.
 //!
-//! **Extension hook (v2).** Extra planes — e.g. per-square marginals of the
-//! enemy piece kinds from a belief tracker — are added with
-//! [`FeatureEncoder::with_extra`] and an [`ExtraPlanes`] provider. They are
-//! appended after the v1 planes; the provider sees the same observation
-//! stream and nothing else. A feature set with extra planes must use a new
+//! **Versions.** [`FeatureConfig`] selects the version (and, for v2, the
+//! belief cap); [`FeatureEncoder::new`] builds the default (v2 with
+//! [`DEFAULT_BELIEF_STATES`]), [`FeatureEncoder::v1`] the 32-plane set.
+//! The first 32 planes of v2 are exactly v1, so a v1 network can be trained
+//! on v2 data by slicing.
+//!
+//! **Extension hook.** Extra planes are added with
+//! [`FeatureEncoder::with_extra`] and an [`ExtraPlanes`] provider (the v2
+//! belief planes are the built-in one: [`BeliefPlanes`]). They are appended
+//! after the planes of the version; the provider sees the same observation
+//! stream and nothing else. A feature set with extra planes has its own
 //! version id (see [`FeatureEncoder::version_id`]).
 
+use fow_belief::Belief;
 use fow_core::bitboard::squares_of;
 use fow_core::encode::{observation_planes, orient};
 use fow_core::{Bitboard, Color, Observation, PieceKind, NUM_PLANES};
 use fow_engine::memory::ObsMemory;
 
-/// Version of the v1 feature set. Bump on any change of the planes.
-pub const FEATURES_VERSION: u32 = 1;
-/// Number of v1 planes.
-pub const NUM_FEATURE_PLANES: usize = 32;
+pub use crate::belief_planes::{
+    BeliefPlanes, BELIEF_PLANE_NAMES, DEFAULT_BELIEF_STATES, NUM_BELIEF_PLANES,
+};
+
+/// Latest feature-set version, the default of [`FeatureEncoder::new`] and
+/// [`FeatureConfig::default`]. Bump on any change of the planes (and keep
+/// the old versions selectable).
+pub const FEATURES_VERSION: u32 = 2;
+/// Every version this build computes.
+pub const SUPPORTED_VERSIONS: [u32; 2] = [1, 2];
+/// Number of v1 planes (also the first planes of v2).
+pub const NUM_V1_PLANES: usize = 32;
+/// Number of v2 planes: v1 + [`NUM_BELIEF_PLANES`].
+pub const NUM_V2_PLANES: usize = NUM_V1_PLANES + NUM_BELIEF_PLANES;
+/// Number of planes of the latest version ([`FEATURES_VERSION`]).
+pub const NUM_FEATURE_PLANES: usize = NUM_V2_PLANES;
 /// Per-opponent-move decay of remembered pieces and of square staleness.
 pub const DECAY: f64 = 0.9;
 /// Normaliser of the ply plane.
 pub const PLY_NORM: f32 = 300.0;
 
-/// Plane indices of the v1 feature set.
+/// Plane indices of the feature sets.
 pub mod plane {
     /// 0..16: [`fow_core::encode::observation_planes`].
     pub const OBSERVATION: usize = 0;
@@ -73,10 +94,16 @@ pub mod plane {
     pub const PROMOTED: usize = 30;
     /// Staleness of fogged squares.
     pub const STALENESS: usize = 31;
+    /// v2: 32..39 belief marginals P(enemy P,N,B,R,Q,K), P(empty).
+    pub const BELIEF: usize = 32;
+    /// v2: belief log-size.
+    pub const BELIEF_LOG_SIZE: usize = 39;
+    /// v2: belief status (1 exact, 0.5 sampled, 0 approximate).
+    pub const BELIEF_STATUS: usize = 40;
 }
 
 /// Short names of the v1 planes (for logs, docs and metadata).
-pub const PLANE_NAMES: [&str; NUM_FEATURE_PLANES] = [
+pub const V1_PLANE_NAMES: [&str; NUM_V1_PLANES] = [
     "own_pawn",
     "own_knight",
     "own_bishop",
@@ -110,6 +137,120 @@ pub const PLANE_NAMES: [&str; NUM_FEATURE_PLANES] = [
     "enemy_promotion_bound",
     "fog_staleness",
 ];
+
+/// Short names of the planes of the latest version (v2: v1 + belief).
+pub const PLANE_NAMES: [&str; NUM_FEATURE_PLANES] = {
+    let mut out = [""; NUM_FEATURE_PLANES];
+    let mut i = 0;
+    while i < NUM_V1_PLANES {
+        out[i] = V1_PLANE_NAMES[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < NUM_BELIEF_PLANES {
+        out[NUM_V1_PLANES + j] = BELIEF_PLANE_NAMES[j];
+        j += 1;
+    }
+    out
+};
+
+/// Number of planes of feature-set `version` (None if unsupported).
+pub fn num_planes_of(version: u32) -> Option<usize> {
+    match version {
+        1 => Some(NUM_V1_PLANES),
+        2 => Some(NUM_V2_PLANES),
+        _ => None,
+    }
+}
+
+/// Plane names of feature-set `version` (None if unsupported).
+pub fn plane_names_of(version: u32) -> Option<&'static [&'static str]> {
+    match version {
+        1 => Some(&V1_PLANE_NAMES),
+        2 => Some(&PLANE_NAMES),
+        _ => None,
+    }
+}
+
+/// Which feature set an encoder computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FeatureConfig {
+    /// Feature-set version ([`SUPPORTED_VERSIONS`]).
+    pub version: u32,
+    /// v2: cap of the feature belief ([`BeliefPlanes`]); ignored by v1.
+    /// Part of the feature definition: serve a network with the cap it was
+    /// trained with (checkpoints record it).
+    pub belief_states: usize,
+}
+
+impl Default for FeatureConfig {
+    fn default() -> Self {
+        FeatureConfig {
+            version: FEATURES_VERSION,
+            belief_states: DEFAULT_BELIEF_STATES,
+        }
+    }
+}
+
+impl FeatureConfig {
+    /// The 32-plane v1 set.
+    pub fn v1() -> FeatureConfig {
+        FeatureConfig {
+            version: 1,
+            belief_states: DEFAULT_BELIEF_STATES,
+        }
+    }
+
+    /// The 41-plane v2 set with belief cap `belief_states`.
+    pub fn v2(belief_states: usize) -> FeatureConfig {
+        FeatureConfig {
+            version: 2,
+            belief_states,
+        }
+    }
+
+    /// `version` (None = latest) and `belief_states` (None = default),
+    /// validated.
+    pub fn new(version: Option<u32>, belief_states: Option<usize>) -> Result<FeatureConfig, String> {
+        let c = FeatureConfig {
+            version: version.unwrap_or(FEATURES_VERSION),
+            belief_states: belief_states.unwrap_or(DEFAULT_BELIEF_STATES),
+        };
+        c.validate()?;
+        Ok(c)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !SUPPORTED_VERSIONS.contains(&self.version) {
+            return Err(format!(
+                "unsupported feature version {} (supported: {SUPPORTED_VERSIONS:?})",
+                self.version
+            ));
+        }
+        if self.version >= 2 && self.belief_states < 2 {
+            return Err(format!("belief_states must be at least 2, got {}", self.belief_states));
+        }
+        Ok(())
+    }
+
+    /// Planes of this set (without user extras).
+    pub fn num_planes(&self) -> usize {
+        num_planes_of(self.version).expect("supported version")
+    }
+
+    /// The belief cap if the set has belief planes.
+    pub fn belief_cap(&self) -> Option<usize> {
+        (self.version >= 2).then_some(self.belief_states)
+    }
+
+    /// `"v1"` or `"v2:belief_states=N"`.
+    pub fn describe(&self) -> String {
+        match self.belief_cap() {
+            None => format!("v{}", self.version),
+            Some(n) => format!("v{}:belief_states={n}", self.version),
+        }
+    }
+}
 
 const INITIAL_COUNT: [u32; 5] = [8, 2, 2, 2, 1];
 const MAX_AGE: usize = 255;
@@ -148,12 +289,12 @@ pub fn quantize(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// Optional extra planes appended after the v1 planes (the v2 hook).
+/// Extra planes appended after the v1 planes (the extension hook; the v2
+/// belief planes, [`BeliefPlanes`], are its built-in provider).
 ///
 /// A provider receives exactly the observation stream the encoder receives
-/// and must be a pure function of it (DESIGN.md §5). Intended use: a belief
-/// tracker writing per-square marginals `P(enemy kind k on sq)` for the six
-/// kinds (6 planes), or its entropy / size.
+/// and must be a pure function of it (DESIGN.md §5), e.g. a belief tracker
+/// writing per-square marginals `P(enemy kind k on sq)`.
 pub trait ExtraPlanes: Send {
     /// Identifier included in [`FeatureEncoder::version_id`], e.g.
     /// `"belief-marginals-1"`.
@@ -179,25 +320,53 @@ pub struct FeatureEncoder {
     lost_last: Bitboard,
     /// Ply at which each square was last visible (`u32::MAX` = never).
     last_visible: [u32; 64],
+    config: FeatureConfig,
+    /// v2: the built-in belief planes (planes 32–40).
+    belief: Option<BeliefPlanes>,
+    /// Planes added with [`FeatureEncoder::with_extra`], after the
+    /// version's planes.
     extra: Option<Box<dyn ExtraPlanes>>,
 }
 
 const NEVER: u32 = u32::MAX;
 
 impl FeatureEncoder {
-    /// A v1 encoder for `color`.
+    /// An encoder of the latest version ([`FeatureConfig::default`]: v2 with
+    /// [`DEFAULT_BELIEF_STATES`]) for `color`.
     pub fn new(color: Color) -> FeatureEncoder {
+        FeatureEncoder::with_config(color, &FeatureConfig::default())
+    }
+
+    /// A v1 (32-plane) encoder for `color`.
+    pub fn v1(color: Color) -> FeatureEncoder {
+        FeatureEncoder::with_config(color, &FeatureConfig::v1())
+    }
+
+    /// An encoder of the feature set `config`.
+    ///
+    /// Panics if `config` is invalid ([`FeatureConfig::validate`]).
+    pub fn with_config(color: Color, config: &FeatureConfig) -> FeatureEncoder {
+        if let Err(e) = config.validate() {
+            panic!("FeatureEncoder: {e}");
+        }
+        let belief = config.belief_cap().map(|n| {
+            let mut b = BeliefPlanes::new(n);
+            b.reset(color);
+            b
+        });
         FeatureEncoder {
             color,
             mem: ObsMemory::new(color),
             post_move_visible: 0,
             lost_last: 0,
             last_visible: [NEVER; 64],
+            config: *config,
+            belief,
             extra: None,
         }
     }
 
-    /// Appends the planes of `extra` after the v1 planes.
+    /// Appends the planes of `extra` after the planes of the version.
     pub fn with_extra(mut self, mut extra: Box<dyn ExtraPlanes>) -> FeatureEncoder {
         extra.reset(self.color);
         self.extra = Some(extra);
@@ -211,6 +380,9 @@ impl FeatureEncoder {
         self.post_move_visible = 0;
         self.lost_last = 0;
         self.last_visible = [NEVER; 64];
+        if let Some(b) = self.belief.as_mut() {
+            b.reset(color);
+        }
         if let Some(e) = self.extra.as_mut() {
             e.reset(color);
         }
@@ -220,17 +392,33 @@ impl FeatureEncoder {
         self.color
     }
 
-    /// Total number of planes (v1 + extra).
-    pub fn num_planes(&self) -> usize {
-        NUM_FEATURE_PLANES + self.extra.as_ref().map_or(0, |e| e.num_planes())
+    /// The feature set computed.
+    pub fn config(&self) -> FeatureConfig {
+        self.config
     }
 
-    /// `"v1"`, or `"v1+<extra id>"` with an extra-plane provider.
+    /// Feature-set version (1 or 2).
+    pub fn version(&self) -> u32 {
+        self.config.version
+    }
+
+    /// Total number of planes (version + extra).
+    pub fn num_planes(&self) -> usize {
+        self.config.num_planes() + self.extra.as_ref().map_or(0, |e| e.num_planes())
+    }
+
+    /// `"v1"` / `"v2"`, or `"v<n>+<extra id>"` with an extra-plane provider.
     pub fn version_id(&self) -> String {
+        let v = self.config.version;
         match &self.extra {
-            None => format!("v{FEATURES_VERSION}"),
-            Some(e) => format!("v{FEATURES_VERSION}+{}", e.id()),
+            None => format!("v{v}"),
+            Some(e) => format!("v{v}+{}", e.id()),
         }
+    }
+
+    /// v2: the feature belief (None for v1).
+    pub fn belief(&self) -> Option<&Belief> {
+        self.belief.as_ref().map(|b| b.belief())
     }
 
     /// The observation-history tracker behind planes 16–30.
@@ -276,6 +464,9 @@ impl FeatureEncoder {
                 .take_while(|c| c.ply == obs.ply)
                 .fold(0, |a, c| a | (1u64 << c.square));
         }
+        if let Some(b) = self.belief.as_mut() {
+            b.observe(obs);
+        }
         if let Some(e) = self.extra.as_mut() {
             e.observe(obs);
         }
@@ -293,7 +484,7 @@ impl FeatureEncoder {
             out.fill(0.0);
             return;
         };
-        let (base, extra) = out.split_at_mut(NUM_FEATURE_PLANES * 64);
+        let (base, rest) = out.split_at_mut(NUM_V1_PLANES * 64);
         observation_planes(obs, &mut base[..NUM_PLANES * 64]);
         base[NUM_PLANES * 64..].fill(0.0);
         let c = self.color;
@@ -325,6 +516,10 @@ impl FeatureEncoder {
                 base[idx(plane::STALENESS, sq)] = decay(turns_since(now, seen));
             }
         }
+        let (belief, extra) = rest.split_at_mut((self.config.num_planes() - NUM_V1_PLANES) * 64);
+        if let Some(b) = self.belief.as_ref() {
+            b.write_planes(belief);
+        }
         if let Some(e) = self.extra.as_ref() {
             e.write_planes(extra);
         }
@@ -353,6 +548,7 @@ impl std::fmt::Debug for FeatureEncoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FeatureEncoder")
             .field("version", &self.version_id())
+            .field("config", &self.config.describe())
             .field("color", &self.color)
             .field("ply", &self.mem.ply())
             .finish()
@@ -478,14 +674,20 @@ mod tests {
         assert!(e.planes()[plane::LOST * 64..(plane::LOST + 1) * 64].iter().all(|&x| x == 0.0));
     }
 
-    #[test]
-    fn values_in_unit_range_and_reset() {
-        let mut rng = Rng::new(5);
-        for _ in 0..20 {
-            let mut g = Game::new().with_max_plies(400);
-            let mut enc = [FeatureEncoder::new(Color::White), FeatureEncoder::new(Color::Black)];
+    /// Random games, both players: planes in [0, 1], planes 0-15 equal the
+    /// observation planes, and (v2) planes 0-31 equal the v1 planes.
+    fn random_games(games: usize, max_plies: u32, config: &FeatureConfig, seed: u64) {
+        let mut rng = Rng::new(seed);
+        for _ in 0..games {
+            let mut g = Game::new().with_max_plies(max_plies);
+            let mut enc = [
+                FeatureEncoder::with_config(Color::White, config),
+                FeatureEncoder::with_config(Color::Black, config),
+            ];
+            let mut v1 = [FeatureEncoder::v1(Color::White), FeatureEncoder::v1(Color::Black)];
             for c in Color::ALL {
                 enc[c.index()].observe(&g.observation(c));
+                v1[c.index()].observe(&g.observation(c));
             }
             while !g.is_over() {
                 let ms = g.legal_moves();
@@ -493,15 +695,109 @@ mod tests {
                 for c in Color::ALL {
                     let o = g.observation(c);
                     enc[c.index()].observe(&o);
+                    v1[c.index()].observe(&o);
+                    if !o.is_my_turn() || o.outcome.is_some() {
+                        continue;
+                    }
                     let p = enc[c.index()].planes();
+                    assert_eq!(p.len(), config.num_planes() * 64);
                     assert!(p.iter().all(|&x| (0.0..=1.0).contains(&x)));
                     assert_eq!(&p[..NUM_PLANES * 64], &observation_planes_vec(&o)[..]);
+                    assert_eq!(&p[..NUM_V1_PLANES * 64], &v1[c.index()].planes()[..]);
+                    if config.version >= 2 {
+                        check_belief_planes(&p, &o);
+                    }
                 }
             }
-            let mut e = FeatureEncoder::new(Color::White);
+            let mut e = FeatureEncoder::with_config(Color::White, config);
             e.reset(Color::Black);
             assert!(e.planes().iter().all(|&x| x == 0.0));
         }
+    }
+
+    /// Consistency of the v2 belief planes with the observation.
+    fn check_belief_planes(p: &[f32], o: &Observation) {
+        let c = o.observer;
+        let own = o.own.iter().fold(0u64, |a, b| a | b);
+        for sq in 0..64u8 {
+            let b: Vec<f32> = (0..7).map(|k| at(p, plane::BELIEF + k, sq, c)).collect();
+            let total: f32 = b.iter().sum();
+            if own & bb(sq) != 0 {
+                assert!(total.abs() < 1e-6, "own square {sq}: {b:?}");
+            } else {
+                assert!((total - 1.0).abs() < 1e-4, "square {sq}: {b:?}");
+            }
+            if o.visible & bb(sq) != 0 && own & bb(sq) == 0 {
+                // Visible: the belief knows the square exactly.
+                for k in 0..6 {
+                    let want = if o.enemy_visible[k] & bb(sq) != 0 { 1.0 } else { 0.0 };
+                    assert!((b[k] - want).abs() < 1e-5, "visible {sq} kind {k}: {b:?}");
+                }
+            }
+        }
+        for pl in [plane::BELIEF_LOG_SIZE, plane::BELIEF_STATUS] {
+            assert!(p[pl * 64..(pl + 1) * 64].iter().all(|&x| x == p[pl * 64]));
+        }
+        assert!([0.0, 0.5, 1.0].contains(&p[plane::BELIEF_STATUS * 64]));
+    }
+
+    #[test]
+    fn values_in_unit_range_and_reset() {
+        random_games(20, 400, &FeatureConfig::v1(), 5);
+    }
+
+    #[test]
+    fn v2_extends_v1_with_consistent_belief_planes() {
+        random_games(4, 160, &FeatureConfig::v2(2_000), 6);
+    }
+
+    #[test]
+    fn versions_and_names() {
+        assert_eq!(FEATURES_VERSION, 2);
+        assert_eq!(NUM_V2_PLANES, 41);
+        assert_eq!(PLANE_NAMES.len(), NUM_FEATURE_PLANES);
+        assert_eq!(&PLANE_NAMES[..NUM_V1_PLANES], &V1_PLANE_NAMES[..]);
+        assert_eq!(PLANE_NAMES[plane::BELIEF], "belief_pawn");
+        assert_eq!(PLANE_NAMES[plane::BELIEF_STATUS], "belief_status");
+        assert_eq!(plane_names_of(1).unwrap().len(), 32);
+        assert_eq!(num_planes_of(2), Some(41));
+        assert_eq!(num_planes_of(3), None);
+        assert!(FeatureConfig::new(Some(3), None).is_err());
+        assert!(FeatureConfig::new(Some(2), Some(1)).is_err());
+        let d = FeatureConfig::default();
+        assert_eq!((d.version, d.belief_states), (2, DEFAULT_BELIEF_STATES));
+        assert_eq!(FeatureConfig::v2(500).describe(), "v2:belief_states=500");
+        assert_eq!(FeatureConfig::v1().describe(), "v1");
+        let e = FeatureEncoder::new(Color::Black);
+        assert_eq!((e.version(), e.num_planes(), e.version_id()), (2, 41, "v2".to_string()));
+        assert!(e.belief().is_some());
+        let e = FeatureEncoder::v1(Color::Black);
+        assert_eq!((e.version(), e.num_planes(), e.version_id()), (1, 32, "v1".to_string()));
+        assert!(e.belief().is_none());
+    }
+
+    #[test]
+    fn belief_planes_after_an_opening() {
+        // 1.e4 h6: White cannot see Black's reply; the belief is exact (the
+        // black replies that look the same to White) and certain about every
+        // visible square.
+        let (g, e) = play(&["e2e4", "h7h6"], Color::White);
+        let p = e.planes();
+        let b = e.belief().unwrap();
+        assert!(b.len() > 1 && b.len() <= 20, "{}", b.len());
+        assert_eq!(p[plane::BELIEF_STATUS * 64], 1.0);
+        let want = ((b.len() as f64).ln() / 1e6f64.ln()) as f32;
+        assert!((p[plane::BELIEF_LOG_SIZE * 64] - want).abs() < 1e-6);
+        // The black king has not moved in any line: P(king on e8) = 1.
+        assert!((at(&p, plane::BELIEF + 5, E8, Color::White) - 1.0).abs() < 1e-6);
+        // The e4 pawn's square: own piece, all belief planes 0.
+        for k in 0..7 {
+            assert_eq!(at(&p, plane::BELIEF + k, E4, Color::White), 0.0);
+        }
+        check_belief_planes(&p, &g.observation(Color::White));
+        // Expected number of black pawns is 8 (none can have been captured).
+        let pawns: f32 = (0..64u8).map(|sq| at(&p, plane::BELIEF, sq, Color::White)).sum();
+        assert!((pawns - 8.0).abs() < 1e-4, "{pawns}");
     }
 
     #[test]
@@ -529,14 +825,23 @@ mod tests {
     #[test]
     fn extra_planes_hook() {
         let g = Game::new();
-        let mut e = FeatureEncoder::new(Color::White).with_extra(Box::new(Constant));
-        assert_eq!(e.num_planes(), NUM_FEATURE_PLANES + 2);
+        let mut e = FeatureEncoder::v1(Color::White).with_extra(Box::new(Constant));
+        assert_eq!(e.num_planes(), NUM_V1_PLANES + 2);
         assert_eq!(e.version_id(), "v1+const-2");
         e.observe(&g.observation(Color::White));
         let p = e.planes();
-        assert!(p[NUM_FEATURE_PLANES * 64..].iter().all(|&x| x == 0.25));
+        assert!(p[NUM_V1_PLANES * 64..].iter().all(|&x| x == 0.25));
         let mut q = vec![0u8; p.len()];
         e.write_planes_u8(&mut Vec::new(), &mut q);
-        assert_eq!(q[NUM_FEATURE_PLANES * 64], 64);
+        assert_eq!(q[NUM_V1_PLANES * 64], 64);
+        // On top of v2: after the belief planes.
+        let mut e = FeatureEncoder::new(Color::White).with_extra(Box::new(Constant));
+        assert_eq!(e.num_planes(), NUM_V2_PLANES + 2);
+        assert_eq!(e.version_id(), "v2+const-2");
+        e.observe(&g.observation(Color::White));
+        let p = e.planes();
+        assert!(p[NUM_V2_PLANES * 64..].iter().all(|&x| x == 0.25));
+        assert_eq!(p[plane::BELIEF_STATUS * 64], 1.0);
+        assert_eq!(p[plane::BELIEF_LOG_SIZE * 64], 0.0);
     }
 }

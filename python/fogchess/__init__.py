@@ -16,8 +16,8 @@ Quick reference
 ``stack_planes`` / ``stack_masks``      batched NN encoders
 ``FogChessEnv``                         two-player turn-based environment
 ``SingleAgentEnv``                      gym-style env vs an ``Opponent``
-``Engine(spec, seed=0)``                Rust engine (random/greedy/scout/guardian) as an ``Opponent``
-``FeatureEncoder``                      NN input features from one player's observation stream
+``Engine(spec, seed=0)``                Rust engine (random/greedy/scout/guardian/bayes/search) as an ``Opponent``
+``FeatureEncoder(version=2)``           NN input features from one player's observation stream (v1: 32, v2: 41 planes)
 ``Belief(color)``                      positions consistent with one player's own observations; marginals
 ``generate_games``                      parallel engine-vs-engine imitation data (dict of arrays)
 ``fogchess.nn``                         PyTorch model / training / NNAgent (needs torch; import explicitly)
@@ -26,7 +26,9 @@ Quick reference
 
 from ._fogchess import (
     BLACK,
+    DEFAULT_BELIEF_STATES,
     FEATURE_PLANE_NAMES,
+    FEATURE_VERSIONS,
     FEATURES_VERSION,
     NUM_ACTIONS,
     NUM_FEATURE_PLANES,
@@ -46,7 +48,9 @@ from ._fogchess import (
     engine_help,
     engine_info,
     engine_names,
+    feature_plane_names,
     generate_games,
+    num_feature_planes,
     stack_masks,
     stack_planes,
 )
@@ -64,7 +68,9 @@ from .env import (
 
 __all__ = [
     "BLACK",
+    "DEFAULT_BELIEF_STATES",
     "FEATURE_PLANE_NAMES",
+    "FEATURE_VERSIONS",
     "FEATURES_VERSION",
     "HAS_GYMNASIUM",
     "NUM_ACTIONS",
@@ -91,7 +97,9 @@ __all__ = [
     "engine_help",
     "engine_info",
     "engine_names",
+    "feature_plane_names",
     "generate_games",
+    "num_feature_planes",
     "play_game",
     "render_observation",
     "stack_masks",

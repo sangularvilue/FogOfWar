@@ -5,6 +5,11 @@ Example::
     python -m fogchess.nn.gen_data --out runs/data/gg3k --games 3000 \\
         --teachers guardian greedy --opening-random-plies 8 --opening-random-prob 0.5
 
+    # strong teachers (E5 with a cheaper config, E4), v2 features
+    python -m fogchess.nn.gen_data --out runs/data/e5e4 --games 2000 --threads 3 \\
+        --teachers search:worlds=16,kcworlds=256,states=30000 bayes:states=30000 \\
+        --features 2 --belief-states 20000 --opening-random-plies 8 --opening-random-prob 0.5
+
 writes ``shard_00000.npz``, … (``--shard-games`` games each) and
 ``meta.json`` (see :mod:`fogchess.nn.data` for the format). Generation is
 deterministic per ``(seed, game index)`` — independent of ``--threads`` — and
@@ -42,6 +47,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--temperature", type=float, default=1.0, help="1 = sample the teacher policy, 0 = argmax")
     p.add_argument("--nodes", type=int, default=None, help="node limit for searching teachers")
     p.add_argument("--depth", type=int, default=None, help="depth limit for searching teachers")
+    p.add_argument("--features", type=int, default=None, choices=[1, 2],
+                   help="feature-set version of the recorded planes (default: the latest, 2)")
+    p.add_argument("--belief-states", type=int, default=None,
+                   help="v2: cap of the feature belief (default fogchess.DEFAULT_BELIEF_STATES)")
     p.add_argument("--shard-games", type=int, default=500)
     p.add_argument("--resume", action="store_true", help="keep existing shards of a run with the same arguments")
     p.add_argument("--quiet", action="store_true")
@@ -66,6 +75,9 @@ def generate(args: argparse.Namespace) -> dict:
         "nodes": args.nodes,
         "depth": args.depth,
         "shard_games": args.shard_games,
+        "features_version": args.features if args.features is not None else fc.FEATURES_VERSION,
+        "belief_states": (args.belief_states or fc.DEFAULT_BELIEF_STATES)
+        if (args.features or fc.FEATURES_VERSION) >= 2 else None,
     }
     meta = None
     if (out / META_FILE).exists():
@@ -98,6 +110,8 @@ def generate(args: argparse.Namespace) -> dict:
             game_offset=g0,
             nodes=args.nodes,
             depth=args.depth,
+            features_version=gen_args["features_version"],
+            belief_states=gen_args["belief_states"],
         )
         if meta is None:
             meta = base_meta(rec, gen_args)
@@ -129,7 +143,7 @@ def generate(args: argparse.Namespace) -> dict:
             print(
                 f"shard {i + 1}/{n_shards}: {n} games, {dec} decisions, "
                 f"{dec / max(rec['seconds'], 1e-9):,.0f} decisions/s, {size / 1e6:.1f} MB "
-                f"({size / max(dec, 1):.0f} B/record on disk)",
+                f"({size / max(dec, 1):.0f} B/record on disk), {rec['seconds']:.0f}s",
                 flush=True,
             )
     assert meta is not None
@@ -144,6 +158,7 @@ def generate(args: argparse.Namespace) -> dict:
         "draws": sum(s["draws"] for s in shards),
         "mean_plies": recs / max(sum(s["games"] for s in shards), 1),
         "num_planes": meta["num_planes"],
+        "seconds": sum(s["seconds"] for s in shards),
         "raw_bytes_per_record": sum(s.get("raw_bytes", 0) for s in shards) / max(recs, 1),
         "disk_bytes_per_record": sum(s["bytes"] for s in shards) / max(recs, 1),
     }

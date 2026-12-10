@@ -11,7 +11,9 @@ import pytest
 import fogchess as fc
 
 C = fc.NUM_FEATURE_PLANES
-KW = dict(max_plies=120, opening_random_plies=6, opening_random_prob=0.5)
+#: v2 features with a small belief cap (test speed).
+BS = 2000
+KW = dict(max_plies=120, opening_random_plies=6, opening_random_prob=0.5, belief_states=BS)
 TEACHERS = (["guardian", "greedy"], ["greedy", "random"])
 
 DTYPES = {
@@ -55,7 +57,8 @@ def test_shapes_and_dtypes(data):
     assert data["legal_offsets"][0] == 0 and data["legal_offsets"][-1] == data["legal_actions"].size
     assert data["specs"] == ["guardian", "greedy", "random"]
     assert data["agent_names"][0].startswith("guardian(")
-    assert data["features_version"] == fc.FEATURES_VERSION and data["num_planes"] == C
+    assert data["features_version"] == fc.FEATURES_VERSION == 2 and data["num_planes"] == C
+    assert data["belief_states"] == BS and data["feature_id"] == f"v2:belief_states={BS}"
     # Heuristic engines report a value only when they capture the king (1.0).
     v = data["value"]
     assert (np.isnan(v) | (v == 1.0)).all() and np.isnan(v).any()
@@ -103,7 +106,7 @@ def test_replay_matches_records_no_skew(data):
     i = 0
     for gi, game_id in enumerate(data["game_index"]):
         g = fc.Game(max_plies=120)
-        enc = [fc.FeatureEncoder(0), fc.FeatureEncoder(1)]
+        enc = [fc.FeatureEncoder(0, belief_states=BS), fc.FeatureEncoder(1, belief_states=BS)]
         for c in (0, 1):
             enc[c].observe(g.observation(c))
         while not g.is_over():
@@ -136,8 +139,33 @@ def test_replay_matches_records_no_skew(data):
     assert i == data["action"].size
 
 
+def test_v1_data_is_a_prefix_of_v2(data):
+    """features_version=1 records the same games (features never influence
+    the teachers) with exactly the first 32 v2 planes."""
+    v1 = fc.generate_games(*TEACHERS, 16, seed=7, threads=2, features_version=1,
+                           **{k: v for k, v in KW.items() if k != "belief_states"})
+    assert v1["features_version"] == 1 and v1["num_planes"] == 32 and v1["belief_states"] is None
+    assert v1["planes"].shape[1:] == (32, 8, 8)
+    np.testing.assert_array_equal(v1["planes"], data["planes"][:, :32])
+    np.testing.assert_array_equal(v1["action"], data["action"])
+    # The belief planes: distributions over (P..K, empty) on squares without own pieces.
+    b = data["planes"][:, 32:39].astype(np.int64).sum(1)
+    own = data["planes"][:, 0:6].sum(1) > 0
+    assert np.abs(b[~own] - 255).max() <= 4 and (b[own] == 0).all()
+    with pytest.raises(ValueError):
+        fc.generate_games(["greedy"], ["greedy"], 1, features_version=3)
+
+
+def test_strong_teachers_record_their_value():
+    d = fc.generate_games(["search:worlds=4,depth=1,kcworlds=16,states=2000"], ["bayes:worlds=16,states=2000"], 2,
+                          seed=5, max_plies=60, belief_states=BS)
+    v = d["value"]
+    assert np.isfinite(v).mean() > 0.9 and ((v[np.isfinite(v)] >= 0) & (v[np.isfinite(v)] <= 1)).all()
+    assert d["agent_names"][0].startswith("search(") and d["agent_names"][1].startswith("bayes(")
+
+
 def test_argmax_temperature():
-    d = fc.generate_games(["guardian"], ["greedy"], 3, seed=1, temperature=0.0, max_plies=100)
+    d = fc.generate_games(["guardian"], ["greedy"], 3, seed=1, temperature=0.0, max_plies=100, belief_states=BS)
     off = d["legal_offsets"]
     for i in range(d["action"].size):
         probs = d["legal_probs"][off[i] : off[i + 1]]
@@ -161,7 +189,7 @@ def test_releases_the_gil():
     result = {}
 
     def work():
-        result["d"] = fc.generate_games(["guardian"], ["guardian"], 400, seed=3, threads=1)
+        result["d"] = fc.generate_games(["guardian"], ["guardian"], 400, seed=3, threads=1, features_version=1)
         done.set()
 
     t = threading.Thread(target=work)

@@ -20,7 +20,8 @@
 //! | `generate_games` | parallel engine-vs-engine imitation data (GIL released) |
 //! | `engine_names`, `engine_help`, `engine_info` | the engines `Engine` / `generate_games` accept |
 //! | `Belief` | fow-belief tracker over one player's own observation stream; per-square marginals |
-//! | `NUM_PLANES`, `NUM_ACTIONS`, `NUM_FEATURE_PLANES`, `FEATURES_VERSION`, `FEATURE_PLANE_NAMES`, `WHITE`, `BLACK`, `START_FEN` | constants |
+//! | `feature_plane_names`, `num_feature_planes` | plane names / count of a feature-set version |
+//! | `NUM_PLANES`, `NUM_ACTIONS`, `NUM_FEATURE_PLANES`, `FEATURES_VERSION`, `FEATURE_VERSIONS`, `FEATURE_PLANE_NAMES`, `DEFAULT_BELIEF_STATES`, `WHITE`, `BLACK`, `START_FEN` | constants (feature constants: the latest version, v2) |
 //!
 //! Agents are constructed in exactly one place, [`agents::build_agent`].
 //!
@@ -69,9 +70,13 @@ fn _fogchess(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(agents::engine_help, m)?)?;
     m.add_function(wrap_pyfunction!(agents::engine_info, m)?)?;
     m.add_class::<PyBelief>()?;
+    m.add_function(wrap_pyfunction!(features::feature_plane_names, m)?)?;
+    m.add_function(wrap_pyfunction!(features::num_feature_planes, m)?)?;
     m.add("NUM_FEATURE_PLANES", fow_data::NUM_FEATURE_PLANES)?;
     m.add("FEATURES_VERSION", fow_data::FEATURES_VERSION)?;
+    m.add("FEATURE_VERSIONS", fow_data::SUPPORTED_VERSIONS.to_vec())?;
     m.add("FEATURE_PLANE_NAMES", fow_data::PLANE_NAMES.to_vec())?;
+    m.add("DEFAULT_BELIEF_STATES", fow_data::DEFAULT_BELIEF_STATES)?;
     m.add("NUM_PLANES", fow_core::NUM_PLANES)?;
     m.add("NUM_ACTIONS", fow_core::NUM_ACTIONS)?;
     m.add("WHITE", fow_core::Color::White.index())?;

@@ -1,7 +1,7 @@
 """``FogNet``: a ResNet over the 8×8 feature planes with three heads.
 
 Input: ``(B, C, 8, 8)`` feature planes from :class:`fogchess.FeatureEncoder`
-(``C = fogchess.NUM_FEATURE_PLANES``), either uint8 as stored by
+(``C = fogchess.num_feature_planes(version)``: 32 for v1, 41 for v2), either uint8 as stored by
 ``generate_games`` (divided by 255 inside :meth:`FogNet.forward`, so training
 and play use exactly the same conversion) or float in ``[0, 1]``.
 
@@ -53,8 +53,11 @@ class ModelConfig:
     value_channels: int = 32
     value_hidden: int = 256
     belief_channels: int = 32
-    #: Feature-set version of the input planes.
+    #: Feature-set version of the input planes (1: 32 planes, 2: 41).
     features_version: int = FEATURES_VERSION
+    #: v2: cap of the feature belief the network was trained with (None: v1
+    #: or unknown -> ``fogchess.DEFAULT_BELIEF_STATES``).
+    belief_states: Optional[int] = None
     extra: Dict[str, object] = field(default_factory=dict)
 
     def to_dict(self) -> dict:

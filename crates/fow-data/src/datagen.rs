@@ -15,9 +15,14 @@
 //! | `value` | `f32` | the teacher's `AgentInfo.value` (NaN if none) |
 //! | `random_move` | `u8` | 1 iff the played move was an opening-randomisation move |
 //!
-//! The planes are computed from the mover's own observation stream only;
-//! the referee's true board is used for `hidden_label` (a training label,
-//! never an input).
+//! The planes are computed from the mover's own observation stream only
+//! (feature set [`DatagenConfig::features`], v2 by default); the referee's
+//! true board is used for `hidden_label` (a training label, never an input).
+//!
+//! **Threads.** Each worker runs its games inside its own one-thread rayon
+//! pool, so the belief trackers of the teachers (E4/E5) and of the v2
+//! features run sequentially in that worker: `threads` workers use
+//! `threads` cores (results never depend on it).
 //!
 //! **Determinism.** Game `i` (global index `game_offset + i`) is a pure
 //! function of `(seed, game index, config)`: its seed is
@@ -37,21 +42,23 @@ use fow_core::{Color, DrawReason, Game, Move, Outcome};
 use fow_engine::policy::sample_index;
 use fow_engine::{mix_seed, Agent, Limits};
 
-use crate::features::FeatureEncoder;
+use crate::features::{FeatureConfig, FeatureEncoder};
 
 /// Builds an agent from a spec string. The Python bindings pass their own
 /// `build_agent` so that one function decides which engines exist.
 pub type AgentFactory = dyn Fn(&str) -> Result<Box<dyn Agent>, String> + Sync;
-/// Builds a fresh feature encoder (v1 by default; a v2 encoder with extra
-/// planes can be plugged in through [`generate_with`]).
+/// Builds a fresh feature encoder ([`generate`] uses
+/// [`DatagenConfig::features`]; custom encoders, e.g. with extra planes,
+/// can be plugged in through [`generate_with`]).
 pub type EncoderFactory = dyn Fn(Color) -> FeatureEncoder + Sync;
 
-/// [`fow_engine::make_agent`].
+/// [`fow_agents::make_agent`]: the full registry (E0–E3, E4 `bayes`, E5
+/// `search`).
 pub fn default_agent_factory(spec: &str) -> Result<Box<dyn Agent>, String> {
-    fow_engine::make_agent(spec)
+    fow_agents::make_agent(spec)
 }
 
-/// The v1 encoder.
+/// The default encoder (latest version, [`FeatureConfig::default`]).
 pub fn default_encoder_factory(color: Color) -> FeatureEncoder {
     FeatureEncoder::new(color)
 }
@@ -83,6 +90,8 @@ pub struct DatagenConfig {
     pub temperature: f32,
     /// Limits handed to the teachers' `policy()`.
     pub limits: Limits,
+    /// Feature set of the recorded planes (used by [`generate`]).
+    pub features: FeatureConfig,
 }
 
 impl Default for DatagenConfig {
@@ -99,6 +108,7 @@ impl Default for DatagenConfig {
             opening_random_prob: 1.0,
             temperature: 1.0,
             limits: Limits::NONE,
+            features: FeatureConfig::default(),
         }
     }
 }
@@ -288,6 +298,7 @@ fn validate(cfg: &DatagenConfig, agents: &AgentFactory) -> Result<Vec<String>, S
     if !(cfg.temperature >= 0.0 && cfg.temperature.is_finite()) {
         return Err("temperature must be finite and >= 0".into());
     }
+    cfg.features.validate()?;
     let specs = unique_specs(cfg);
     if specs.len() > u8::MAX as usize {
         return Err("at most 255 distinct specs".into());
@@ -303,12 +314,14 @@ pub fn agent_names(specs: &[String], agents: &AgentFactory) -> Result<Vec<String
     specs.iter().map(|s| agents(s).map(|a| a.name())).collect()
 }
 
-/// [`generate_with`] with the v1 feature encoder.
+/// [`generate_with`] with the feature set `cfg.features`.
 pub fn generate(
     cfg: &DatagenConfig,
     agents: &AgentFactory,
 ) -> Result<(Records, DatagenStats), String> {
-    generate_with(cfg, agents, &default_encoder_factory)
+    cfg.features.validate()?;
+    let features = cfg.features;
+    generate_with(cfg, agents, &move |c| FeatureEncoder::with_config(c, &features))
 }
 
 /// Generates `cfg.games` games on `cfg.threads` threads.
@@ -331,18 +344,26 @@ pub fn generate_with(
     let failed = AtomicBool::new(false);
     let slots: Vec<Mutex<Option<Result<Records, String>>>> =
         (0..n).map(|_| Mutex::new(None)).collect();
+    let work = || loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        if i >= n || failed.load(Ordering::Relaxed) {
+            break;
+        }
+        let r = play_game(cfg, &specs, cfg.game_offset + i as u64, agents, encoders);
+        if r.is_err() {
+            failed.store(true, Ordering::Relaxed);
+        }
+        *slots[i].lock().unwrap() = Some(r);
+    };
     std::thread::scope(|s| {
         for _ in 0..threads {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= n || failed.load(Ordering::Relaxed) {
-                    break;
+            s.spawn(|| {
+                // A private one-thread pool: rayon work of the beliefs
+                // (teachers' and features') stays on this worker's core.
+                match rayon::ThreadPoolBuilder::new().num_threads(1).build() {
+                    Ok(pool) => pool.install(work),
+                    Err(_) => work(),
                 }
-                let r = play_game(cfg, &specs, cfg.game_offset + i as u64, agents, encoders);
-                if r.is_err() {
-                    failed.store(true, Ordering::Relaxed);
-                }
-                *slots[i].lock().unwrap() = Some(r);
             });
         }
     });
@@ -513,7 +534,7 @@ pub fn play_game(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::NUM_FEATURE_PLANES;
+    use crate::features::{plane, NUM_V1_PLANES, NUM_V2_PLANES};
     use fow_core::encode::legal_actions;
 
     fn cfg(games: usize, threads: usize) -> DatagenConfig {
@@ -526,6 +547,7 @@ mod tests {
             max_plies: 120,
             opening_random_plies: 6,
             opening_random_prob: 0.5,
+            features: FeatureConfig::v1(),
             ..DatagenConfig::default()
         }
     }
@@ -543,7 +565,7 @@ mod tests {
         let (tail, _) = generate(&c, &default_agent_factory).unwrap();
         let first = a.game.iter().position(|&g| g == 4).unwrap();
         assert_eq!(tail.action, a.action[first..]);
-        assert_eq!(tail.planes, a.planes[first * NUM_FEATURE_PLANES * 64..]);
+        assert_eq!(tail.planes, a.planes[first * NUM_V1_PLANES * 64..]);
         assert_eq!(tail.game_index, a.game_index[4..]);
         let mut joined = generate(
             &DatagenConfig {
@@ -563,8 +585,8 @@ mod tests {
         let (r, _) = generate(&cfg(10, 2), &default_agent_factory).unwrap();
         let n = r.len();
         assert!(n > 0);
-        assert_eq!(r.num_planes, NUM_FEATURE_PLANES);
-        assert_eq!(r.planes.len(), n * NUM_FEATURE_PLANES * 64);
+        assert_eq!(r.num_planes, NUM_V1_PLANES);
+        assert_eq!(r.planes.len(), n * NUM_V1_PLANES * 64);
         assert_eq!(r.legal_offsets.len(), n + 1);
         assert_eq!(r.hidden_label.len(), n * 64);
         assert_eq!(r.game_plies.iter().map(|&p| p as usize).sum::<usize>(), n);
@@ -582,7 +604,7 @@ mod tests {
             assert!(r.hidden_label[i * 64..(i + 1) * 64].iter().all(|&x| x <= 6));
             // Visible squares: the label agrees with the visible-enemy planes
             // (planes 6..12) of the input; hidden squares are not visible.
-            let p = &r.planes[i * NUM_FEATURE_PLANES * 64..(i + 1) * NUM_FEATURE_PLANES * 64];
+            let p = &r.planes[i * NUM_V1_PLANES * 64..(i + 1) * NUM_V1_PLANES * 64];
             for sq in 0..64usize {
                 let hidden = r.hidden_mask[i] >> sq & 1 == 1;
                 assert_eq!(p[12 * 64 + sq] == 0, hidden);
@@ -614,11 +636,11 @@ mod tests {
         let mut i = 0;
         for g in 0..r.num_games() {
             let mut game = Game::new().with_max_plies(120);
-            let mut enc = [FeatureEncoder::new(Color::White), FeatureEncoder::new(Color::Black)];
+            let mut enc = [FeatureEncoder::v1(Color::White), FeatureEncoder::v1(Color::Black)];
             for c in Color::ALL {
                 enc[c.index()].observe(&game.observation(c));
             }
-            let mut buf = vec![0u8; NUM_FEATURE_PLANES * 64];
+            let mut buf = vec![0u8; NUM_V1_PLANES * 64];
             let mut scratch = Vec::new();
             while !game.is_over() {
                 assert_eq!(r.game[i], r.game_index[g]);
@@ -639,6 +661,50 @@ mod tests {
             assert_eq!(outcome_code(game.outcome().unwrap()), r.game_reason[g]);
         }
         assert_eq!(i, r.len());
+    }
+
+    /// v2 data: the same games as v1 (features never influence the
+    /// teachers), the first 32 planes equal the v1 planes, deterministic
+    /// across thread counts; E4/E5 teachers record their value estimate.
+    #[test]
+    fn v2_records_extend_v1() {
+        let mut c1 = cfg(4, 1);
+        c1.white_specs = vec!["guardian".into(), "bayes:worlds=16,states=2000".into()];
+        c1.black_specs = vec!["search:worlds=4,depth=1,kcworlds=16,states=2000".into(), "greedy".into()];
+        c1.max_plies = 60;
+        let (r1, _) = generate(&c1, &default_agent_factory).unwrap();
+        let mut c2 = c1.clone();
+        c2.features = FeatureConfig::v2(1_000);
+        let (r2, s2) = generate(&c2, &default_agent_factory).unwrap();
+        c2.threads = 3;
+        let (r3, _) = generate(&c2, &default_agent_factory).unwrap();
+        assert!(r2 == r3, "v2 records depend on the thread count");
+        assert_eq!(s2.decisions, r1.len());
+        assert_eq!(r2.num_planes, NUM_V2_PLANES);
+        assert_eq!(r1.action, r2.action);
+        assert_eq!(r1.legal_actions, r2.legal_actions);
+        assert!(bits(&r1.value).eq(bits(&r2.value)));
+        let (a, b) = (NUM_V1_PLANES * 64, NUM_V2_PLANES * 64);
+        for i in 0..r1.len() {
+            assert_eq!(&r1.planes[i * a..(i + 1) * a], &r2.planes[i * b..i * b + a]);
+            let status = r2.planes[i * b + plane::BELIEF_STATUS * 64];
+            assert!([0, 128, 255].contains(&status), "{status}");
+        }
+        // Teachers with a value estimate (bayes, search) record it.
+        let specs = unique_specs(&c1);
+        let with_value = |name: &str| specs.iter().position(|s| s.starts_with(name)).unwrap() as u8;
+        for i in 0..r1.len() {
+            let t = r1.teacher[i];
+            if t == with_value("guardian") || t == with_value("greedy") {
+                assert!(r1.value[i].is_nan());
+            } else if t == with_value("bayes") {
+                assert!((0.0..=1.0).contains(&r1.value[i]), "{}", r1.value[i]);
+            }
+        }
+        assert!(r1.value.iter().any(|v| !v.is_nan()));
+        let mut bad = c2.clone();
+        bad.features.version = 7;
+        assert!(generate(&bad, &default_agent_factory).is_err());
     }
 
     #[test]
