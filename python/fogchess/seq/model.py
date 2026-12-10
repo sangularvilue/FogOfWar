@@ -356,13 +356,15 @@ class SeqNet(nn.Module):
         mem = self.trunk(tokens)
         cos, sin = self.rope.cos_sin(tokens[..., 1])
         mem_kv = self._mem_kv(mem, cos, sin)
-        # decisions -> (B, D) layout (dec_b is non-decreasing)
+        # decisions -> (B, D) layout (dec_b is non-decreasing). The index
+        # bookkeeping runs on the CPU: it needs a host sync for `nd` anyway,
+        # and int64 bincount / cumsum are not available on every MPS build.
         n = dec_b.shape[0]
-        counts = torch.bincount(dec_b, minlength=bsz)
+        db = dec_b.detach().cpu()
+        counts = torch.bincount(db, minlength=bsz)
         nd = int(counts.max().item()) if n else 0
         starts = torch.cumsum(counts, 0) - counts
-        col = torch.arange(n, device=tokens.device) - starts[dec_b]
-        flat = dec_b * nd + col
+        flat = (db * nd + torch.arange(n) - starts[db]).to(tokens.device)
         pos_t = torch.zeros(bsz * nd, dtype=torch.long, device=tokens.device)
         pos_t[flat] = dec_t
         valid = torch.zeros(bsz * nd, dtype=torch.bool, device=tokens.device)
