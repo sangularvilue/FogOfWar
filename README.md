@@ -29,6 +29,7 @@ prior work (the Obscuro paper and the obscuro-chess JS engine).
 | E5 search, re-tuned belief, vs E4 bayes | 80.0 ± 4.0% (+241 Elo) |
 | NN `e5e4-imitation-v2-6x64` vs guardian / E4 bayes / E5 search | 91% / 41% / 12% |
 | NN v2 (belief input planes) vs NN v1 (same data, no belief planes) | 71.0 ± 6.0% (+156 Elo) |
+| NN transformer on raw observation tokens `seq-e5e4-imitation-arch2` (same data) vs guardian / E4 bayes / NN v2 | 66% / 12.5% / 19% |
 
 E5 leaves its king capturable on ~0–0.5% of moves (guardian ~4%). The
 re-tuned belief keeps the true position in P on 72% of E5's decisions against
