@@ -27,6 +27,9 @@
 
 pub mod bayes;
 pub mod common;
+pub mod isgame;
+pub mod issearch;
+pub mod kingsafe;
 pub mod oracle;
 pub mod presets;
 pub mod search;
@@ -36,6 +39,7 @@ use std::sync::OnceLock;
 pub use bayes::{BayesAgent, BayesConfig};
 pub use common::PriorChoice;
 pub use fow_engine::{Agent, AgentInfo, EngineEntry, Limits, Oracle, Player};
+pub use issearch::{IsSearchAgent, IsSearchConfig};
 pub use oracle::{OracleSearch, OracleSearchConfig};
 pub use search::{SearchAgent, SearchConfig};
 
@@ -59,6 +63,12 @@ pub fn engines() -> &'static [EngineEntry] {
             "E5",
             "belief + PIMC: exact alpha-beta in posterior-sampled worlds, mean win probability",
             SearchAgent
+        ));
+        v.push(agent_entry!(
+            "issearch",
+            "E6",
+            "belief + PIMC + observation-grouped subgames at the root (no strategy fusion at our next move), exact king safety over P",
+            IsSearchAgent
         ));
         v.extend(base.iter().filter(|e| e.is_oracle()).copied());
         v.push(oracle_entry!(
@@ -114,7 +124,7 @@ mod tests {
     fn registry_covers_everything() {
         assert_eq!(
             agent_names(),
-            vec!["random", "greedy", "scout", "guardian", "bayes", "search"]
+            vec!["random", "greedy", "scout", "guardian", "bayes", "search", "issearch"]
         );
         assert_eq!(oracle_names(), vec!["oracle-greedy", "oracle-search"]);
         for name in agent_names() {

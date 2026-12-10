@@ -447,6 +447,54 @@ fn score_root_moves_equals_standalone_full_window_search_of_each_child() {
 }
 
 #[test]
+fn score_root_moves_margin_is_exact_near_the_top_and_bounds_the_rest() {
+    let mut s = searcher();
+    let mut exact = searcher();
+    let positions = random_positions(80, 91, 80);
+    let (mut checked, mut bounded) = (0, 0);
+    for p in &positions {
+        for depth in 1..=2u32 {
+            let want = exact.score_root_moves(p, depth);
+            for margin in [60, 250] {
+                s.clear();
+                let got = s.score_root_moves_margin(p, depth, margin);
+                let best = want.iter().map(|x| x.1).max().unwrap();
+                assert_eq!(got.len(), want.len());
+                for (&(m, v, ex), &(m2, t)) in got.iter().zip(&want) {
+                    assert_eq!(m, m2);
+                    if ex {
+                        assert_eq!(v, t, "{m} depth {depth} fen {}", p.to_fen());
+                    } else {
+                        bounded += 1;
+                        assert!(v >= t, "not an upper bound: {m} {v} < {t}");
+                        assert!(v <= best - margin, "{m} {v} best {best}");
+                    }
+                    if t > best - margin {
+                        assert!(ex, "{m} within the margin but not exact");
+                    }
+                    checked += 1;
+                }
+                // Reproducible on a cleared searcher; all exact with an
+                // infinite margin.
+                s.clear();
+                assert_eq!(got, s.score_root_moves_margin(p, depth, margin));
+            }
+            let all = s.score_root_moves_margin(p, depth, INF);
+            let all: Vec<(Move, i32)> = all
+                .iter()
+                .map(|&(m, v, e)| {
+                    assert!(e);
+                    (m, v)
+                })
+                .collect();
+            assert_eq!(all, want);
+        }
+    }
+    assert!(checked > 5000, "{checked}");
+    assert!(bounded > 1000, "{bounded}");
+}
+
+#[test]
 fn score_root_moves_does_not_depend_on_searcher_state() {
     let positions = random_positions(30, 5, 50);
     let mut warm = searcher();
