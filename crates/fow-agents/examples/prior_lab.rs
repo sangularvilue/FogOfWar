@@ -7,12 +7,13 @@
 //! # fit (conditional logit, L-BFGS) on human + engine games, held-out by game
 //! cargo run --release -p fow-agents --example prior_lab -- fit \
 //!     --human runs/human/chesscom_fow.jsonl --arena a.json --arena b.json \
-//!     [--train mix|engine|human] [--human-weight W] [--reg X] [--threads T]
+//!     [--train mix|engine|human] [--human-weight W] [--reg X] [--threads T] \
+//!     [--cross]
 //!
 //! # calibration of beliefs with several priors on identical observation streams
 //! cargo run --release -p fow-agents --example prior_lab -- calib \
 //!     --arena a.json [--arena b.json ...] --priors fitted,rich [--threads T] \
-//!     [--max-games N]
+//!     [--max-games N] [--coef FILE]
 //! ```
 //!
 //! **fit.** Every game is replayed through the referee. Each decision gives
@@ -24,8 +25,10 @@
 //! floor ε; the objective is the (source-weighted) mean negative
 //! log-likelihood + L2/2·|w|². Held-out log-loss is reported per mover
 //! (human, and each engine family of the arena files) with a 95% CI
-//! clustered by game. The fitted coefficients are printed for
-//! `src/presets.rs`. Human records carry no player names; nothing of them
+//! clustered by game. `--cross` also fits one rich model per mover family
+//! (the components of `prior=adapt`). The fitted coefficients are printed
+//! for `src/presets.rs`, and as `coef line` rows that `calib --coef FILE`
+//! accepts as prior names. Human records carry no player names; nothing of them
 //! is written out except aggregate numbers.
 //!
 //! **calib.** Replays arena games; for both players, beliefs with the
@@ -35,7 +38,10 @@
 //! P_kc over P (posterior probability that our king is capturable right
 //! after it) against the truth. Reports Σ P_kc vs the number of events,
 //! the Brier and log score of P_kc, and ln w(true), with paired per-game
-//! differences against the first prior.
+//! differences against the first prior. Two choice-free checks do not
+//! depend on the move the player chose (which favours moves the belief
+//! thinks safe): the probability that our king is attacked before our
+//! move, and P_kc of every legal move, each against the truth.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};

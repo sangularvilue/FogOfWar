@@ -33,7 +33,7 @@ pub enum PriorChoice {
     /// The same 11 features refit on E4/E5/E6/network games and human
     /// games (`examples/prior_lab.rs`, see [`presets::refit`]).
     Refit,
-    /// fow-belief's rich prior (30 features) fitted on the same data
+    /// fow-belief's rich prior (33 features) fitted on the same data
     /// ([`presets::rich`]).
     Rich,
     /// Online-weighted mixture of the rich model and per-opponent-family
