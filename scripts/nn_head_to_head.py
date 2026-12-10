@@ -1,5 +1,8 @@
 """Head-to-head match of two trained networks (arg-max play, T = 0).
 
+Either checkpoint may be a ResNet (``fogchess.nn``) or a sequence model
+(``fogchess.seq``); ``fogchess.nn.agent.load_agent`` picks the agent.
+
 Colour-balanced: game ``i`` has network A as White iff ``i`` is even, and
 colour-swapped pairs share a seed. Two deterministic networks would replay
 the same two games, so each side plays its first ``--random-moves`` moves
@@ -59,11 +62,11 @@ def main(argv=None) -> int:
     import torch
 
     torch.set_num_threads(1)
-    from fogchess.nn import NNAgent
+    from fogchess.nn import load_agent
     from fogchess.nn.evaluate import fmt, play_games, summarize_games
 
-    a = RandomOpening(NNAgent(args.a, "cpu", 0.0), args.random_moves)
-    b = RandomOpening(NNAgent(args.b, "cpu", 0.0), args.random_moves)
+    a = RandomOpening(load_agent(args.a, "cpu", 0.0), args.random_moves)
+    b = RandomOpening(load_agent(args.b, "cpu", 0.0), args.random_moves)
     t = time.time()
     games = args.games + args.games % 2
     r = summarize_games(play_games(a, b, range(games), args.seed, args.max_plies))

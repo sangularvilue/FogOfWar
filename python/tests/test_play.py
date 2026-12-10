@@ -513,7 +513,7 @@ def test_network_opponent(client, server, name):
     the matching encoder from the checkpoint) plays through the API."""
     cat = client.ok("/api/catalog")
     net = next(n for n in cat["networks"] if n["name"] == name)
-    assert "features v" in net["summary"]
+    assert "features v" in net["summary"] or "token format v" in net["summary"]
     st = client.wait_turn(client.new({"kind": "nn", "id": net["id"], "temperature": 0}, "black"))
     assert st["opponent"]["kind"] == "nn" and st["opponent"]["device"] in ("cpu", "mps", "cuda")
     rng = random.Random(1)

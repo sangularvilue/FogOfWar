@@ -13,6 +13,12 @@ The encoder is built from the checkpoint's metadata
 (:func:`checkpoint_features`): feature version 1 (32 planes) or 2 (41
 planes; with the belief cap used for the training data), so networks of
 either version keep working.
+
+:func:`load_checkpoint` and :func:`load_agent` also accept sequence-model
+checkpoints (``fogchess.seq``, format ``fogchess-seq``): ``load_agent``
+returns an :class:`NNAgent` for ResNet checkpoints and a
+:class:`fogchess.seq.SeqAgent` for sequence models, with the same
+``Opponent`` protocol, so the evaluation scripts and the GUI play both.
 """
 
 from __future__ import annotations
@@ -63,12 +69,34 @@ def make_encoder(ckpt: Dict[str, Any], belief_states: Optional[int] = None) -> f
     return fc.FeatureEncoder(version=f["version"])
 
 
-def load_checkpoint(path: Union[str, os.PathLike], device: Any = "cpu") -> Tuple[FogNet, Dict[str, Any]]:
+def is_seq_checkpoint(ckpt: Any) -> bool:
+    """Whether a loaded checkpoint dict is a ``fogchess.seq`` sequence model."""
+    return isinstance(ckpt, dict) and ckpt.get("format") == "fogchess-seq"
+
+
+def checkpoint_info(ckpt: Dict[str, Any]) -> Dict[str, Any]:
+    """What a checkpoint's network reads: the feature set (ResNet,
+    :func:`checkpoint_features`) or the model type and token format
+    (sequence model)."""
+    if is_seq_checkpoint(ckpt):
+        return {"model_type": ckpt.get("model_type"), "token_format_version": ckpt.get("token_format_version")}
+    return checkpoint_features(ckpt)
+
+
+def load_checkpoint(path: Union[str, os.PathLike], device: Any = "cpu") -> Tuple[Any, Dict[str, Any]]:
     """Loads a ``train.py`` checkpoint; returns ``(model in eval mode, checkpoint dict)``.
 
     Refuses checkpoints whose feature set this build cannot compute
-    (:func:`checkpoint_features`)."""
+    (:func:`checkpoint_features`). Sequence-model checkpoints
+    (``fogchess.seq.train``) load as their :class:`fogchess.seq.SeqNet`."""
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    if is_seq_checkpoint(ckpt):
+        from ..seq.agent import model_from_checkpoint
+
+        try:
+            return model_from_checkpoint(ckpt, device), ckpt
+        except ValueError as e:
+            raise ValueError(f"{path}: {e}") from None
     if ckpt.get("format") != "fogchess-nn":
         raise ValueError(f"{path}: not a fogchess-nn checkpoint")
     cfg = ModelConfig.from_dict(ckpt["model_config"])
@@ -80,6 +108,25 @@ def load_checkpoint(path: Union[str, os.PathLike], device: Any = "cpu") -> Tuple
     model.load_state_dict(ckpt["state_dict"])
     model.to(device).eval()
     return model, ckpt
+
+
+def load_agent(
+    checkpoint: Union[str, os.PathLike, Tuple[Any, Dict[str, Any]]],
+    device: Any = "cpu",
+    temperature: float = 0.0,
+    seed: Optional[int] = None,
+    name: Optional[str] = None,
+) -> Any:
+    """An ``Opponent`` for any network checkpoint (path or the pair from
+    :func:`load_checkpoint`): :class:`NNAgent` (ResNet) or
+    :class:`fogchess.seq.SeqAgent` (sequence model)."""
+    if not isinstance(checkpoint, tuple):
+        checkpoint = load_checkpoint(checkpoint, device)
+    if is_seq_checkpoint(checkpoint[1]):
+        from ..seq.agent import SeqAgent
+
+        return SeqAgent(checkpoint, device, temperature, seed=seed, name=name)
+    return NNAgent(checkpoint, device, temperature, seed=seed, name=name)
 
 
 def _check_obs(obs: Any, who: str) -> fc.Observation:
@@ -116,6 +163,8 @@ class NNAgent:
             self.model.to(device).eval()
         else:
             self.model, self.ckpt = load_checkpoint(checkpoint, device)
+        if is_seq_checkpoint(self.ckpt):
+            raise ValueError("a sequence-model checkpoint: use load_agent() or fogchess.seq.SeqAgent")
         self.device = torch.device(device)
         self.temperature = float(temperature)
         self.seed = seed
