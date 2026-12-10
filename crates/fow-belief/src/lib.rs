@@ -140,8 +140,9 @@ pub use belief::{Belief, BeliefConfig, BeliefStats, BeliefStatus, EnemyMarginals
 pub use expand::ExpandCounts;
 pub use fow_core::Observation;
 pub use prior::{
-    FeatureWeights, MovePrior, PriorConfig, PriorKind, SoftmaxPrior, UniformPrior, FEATURE_NAMES,
-    NUM_FEATURES,
+    FeatureWeights, MixtureComponent, MixturePrior, MixtureSpec, MovePrior, PriorConfig, PriorKind,
+    RichPrior, RichWeights, SoftmaxPrior, UniformPrior, FEATURE_NAMES, NUM_FEATURES, NUM_RICH,
+    RICH_NAMES,
 };
 
 /// **Evaluation-only helpers.** They take the *true* position and are meant

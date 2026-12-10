@@ -117,8 +117,9 @@ the built-in `ExtraPlanes` provider):
 
 The v2 belief: `fow_belief::Belief` with `max_states = belief_states`
 (default `DEFAULT_BELIEF_STATES = 20 000`; resampled to half beyond the
-cap), the fitted opponent prior of E4/E5 (`fow_agents::presets::fitted`),
-no replays, constant seed. Cost: ~1–2 ms per ply at the default cap in
+cap), the fitted opponent prior (`fow_agents::presets::fitted`, E4/E5's
+default when v2 was defined; the engines now default to `prior=adapt`, the
+planes keep `fitted`), no replays, constant seed. Cost: ~1–2 ms per ply at the default cap in
 E4/E5 games (one opponent-ply expansion per ply; marginals are computed
 only when planes are requested). The final observation of a game is not
 tracked (no decision follows). The tracker assumes the standard initial

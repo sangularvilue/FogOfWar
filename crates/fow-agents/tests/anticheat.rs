@@ -121,6 +121,35 @@ fn bayes_passes() {
     check(&r, 10, 20);
 }
 
+/// The refit / rich priors and the online mixture (`prior=adapt`, whose
+/// weights are updated from the belief's own observation likelihoods):
+/// identical observation streams must give bit-identical policies, also
+/// with a different number of belief threads (the mixture's per-component
+/// masses are summed in a fixed order).
+#[test]
+fn new_priors_pass() {
+    for p in ["refit", "rich", "adapt"] {
+        let s = format!("search:worlds=8,depth=2,kcworlds=32,states=20000,parents=5000,prior={p}");
+        let r = run(&s, &s, &cfg(40, 31, "greedy:temp=1"));
+        check(&r, 20, 50);
+    }
+    let s = "bayes:worlds=16,states=5000,info=0.005,prior=adapt";
+    let r = run(s, s, &cfg(30, 37, "search:worlds=4,depth=1,states=2000"));
+    check(&r, 10, 20);
+    let s = "issearch:worlds=8,depth=2,gworlds=6,cands=2,maxcands=3,kcworlds=256,states=20000,\
+             prior=adapt";
+    let r = run(s, s, &cfg(20, 41, "greedy:temp=1"));
+    check(&r, 10, 20);
+}
+
+#[test]
+fn adapt_is_thread_count_independent() {
+    let a = "search:worlds=12,depth=2,kcworlds=24,states=5000,threads=1,prior=adapt";
+    let b = "search:worlds=12,depth=2,kcworlds=24,states=5000,threads=3,prior=adapt";
+    let r = run(a, b, &cfg(30, 43, "guardian:temp=0.5"));
+    check(&r, 15, 30);
+}
+
 // ---------------------------------------------------------------------
 // Power check: a PIMC agent that leaks the true position as one extra
 // world (weight 1/(K+1)) — the kind of bug a belief/search integration can

@@ -28,9 +28,21 @@ pub enum PriorChoice {
     /// fow-belief's hand-set softmax weights (T = 1, ε = 0.04).
     Softmax,
     /// Maximum-likelihood weights fitted on engine games
-    /// (`examples/fit_prior.rs`, see [`presets::FITTED`]).
+    /// (`examples/fit_prior.rs`, see [`presets::fitted`]).
     Fitted,
+    /// The same 11 features refit on E4/E5/E6/network games and human
+    /// games (`examples/prior_lab.rs`, see [`presets::refit`]).
+    Refit,
+    /// fow-belief's rich prior (33 features) fitted on the same data
+    /// ([`presets::rich`]).
+    Rich,
+    /// Online-weighted mixture of the rich model and per-opponent-family
+    /// fits, reweighted by our own observations ([`presets::adapt`]).
+    Adapt,
 }
+
+/// Every [`PriorChoice`] value name (for help texts).
+pub const PRIOR_NAMES: &str = "uniform|softmax|fitted|refit|rich|adapt";
 
 impl PriorChoice {
     pub fn config(self) -> PriorConfig {
@@ -38,8 +50,21 @@ impl PriorChoice {
             PriorChoice::Uniform => PriorConfig::uniform(),
             PriorChoice::Softmax => PriorConfig::default(),
             PriorChoice::Fitted => presets::fitted(),
+            PriorChoice::Refit => presets::refit(),
+            PriorChoice::Rich => presets::rich(),
+            PriorChoice::Adapt => presets::adapt(),
         }
     }
+
+    /// Every choice.
+    pub const ALL: [PriorChoice; 6] = [
+        PriorChoice::Uniform,
+        PriorChoice::Softmax,
+        PriorChoice::Fitted,
+        PriorChoice::Refit,
+        PriorChoice::Rich,
+        PriorChoice::Adapt,
+    ];
 }
 
 impl fmt::Display for PriorChoice {
@@ -48,6 +73,9 @@ impl fmt::Display for PriorChoice {
             PriorChoice::Uniform => "uniform",
             PriorChoice::Softmax => "softmax",
             PriorChoice::Fitted => "fitted",
+            PriorChoice::Refit => "refit",
+            PriorChoice::Rich => "rich",
+            PriorChoice::Adapt => "adapt",
         })
     }
 }
@@ -59,7 +87,10 @@ impl FromStr for PriorChoice {
             "uniform" | "u" => Ok(PriorChoice::Uniform),
             "softmax" | "hand" | "handset" | "s" => Ok(PriorChoice::Softmax),
             "fitted" | "fit" | "f" => Ok(PriorChoice::Fitted),
-            _ => Err(format!("expected uniform|softmax|fitted, got {s:?}")),
+            "refit" => Ok(PriorChoice::Refit),
+            "rich" => Ok(PriorChoice::Rich),
+            "adapt" | "mixture" => Ok(PriorChoice::Adapt),
+            _ => Err(format!("expected {PRIOR_NAMES}, got {s:?}")),
         }
     }
 }
@@ -412,6 +443,8 @@ pub fn prior_kind_str(p: &PriorConfig) -> &'static str {
     match p.kind {
         PriorKind::Uniform => "uniform",
         PriorKind::Softmax => "softmax",
+        PriorKind::Rich => "rich",
+        PriorKind::Mixture => "mixture",
     }
 }
 
@@ -461,11 +494,7 @@ mod tests {
 
     #[test]
     fn prior_choice_round_trip() {
-        for p in [
-            PriorChoice::Uniform,
-            PriorChoice::Softmax,
-            PriorChoice::Fitted,
-        ] {
+        for p in PriorChoice::ALL {
             assert_eq!(p.to_string().parse::<PriorChoice>().unwrap(), p);
         }
         assert!("nope".parse::<PriorChoice>().is_err());
