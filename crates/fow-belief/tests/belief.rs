@@ -1,0 +1,502 @@
+//! Integration tests of the belief tracker (run with `--release`).
+
+mod common;
+
+use common::{pick, play, Mover};
+use fow_belief::expand::{Batch, ExpandCtx};
+use fow_belief::key::{group_entries, materialize_entries, KeyKind, Sources};
+use fow_belief::{eval, Belief, BeliefConfig, BeliefStatus, PriorConfig, UniformPrior};
+use fow_core::rng::Rng;
+use fow_core::{Color, Game, Move, Observation, Position};
+
+fn cfg(max_states: usize) -> BeliefConfig {
+    BeliefConfig {
+        max_states,
+        ..BeliefConfig::default()
+    }
+}
+
+/// Every state reproduces the latest observation exactly.
+fn assert_consistent(b: &Belief, obs: &Observation) {
+    for s in b.states() {
+        assert!(
+            s.observation(b.me()).same_info(obs),
+            "state {} inconsistent with the latest observation (ply {})",
+            s.to_fen(),
+            obs.ply
+        );
+    }
+    let total: f64 = b.weights().iter().sum();
+    assert!((total - 1.0).abs() < 1e-9, "weights sum to {total}");
+    assert!(b.weights().iter().all(|&w| w > 0.0));
+}
+
+/// (a) + (d): in random and semi-greedy games the truth is in P whenever the
+/// belief is exact (checked after every ply, both players), and every state
+/// reproduces the latest observation.
+#[test]
+fn truth_in_exact_belief_and_states_consistent() {
+    let c = cfg(30_000);
+    let mut exact_checks = 0u64;
+    let mut sampled_seen = 0u64;
+    for mover in [Mover::Random, Mover::SemiGreedy] {
+        for seed in 0..24u64 {
+            play(seed * 7 + 1, mover, &c, 90, |game, beliefs| {
+                for b in beliefs {
+                    let obs = game.observation(b.me());
+                    if game.is_over() && b.is_empty() {
+                        continue;
+                    }
+                    assert!(!b.is_empty(), "empty belief at ply {}", game.ply());
+                    assert_consistent(b, &obs);
+                    if b.is_exact() {
+                        exact_checks += 1;
+                        assert!(
+                            eval::contains(b, game.position()),
+                            "{mover:?} seed {seed}: truth {} missing from exact belief of {:?} at ply {} (|P| = {})",
+                            game.position().to_fen(),
+                            b.me(),
+                            game.ply(),
+                            b.len()
+                        );
+                        let lp = eval::log_prob(b, game.position()).unwrap();
+                        assert!(lp.is_finite() && lp <= 0.0);
+                    } else {
+                        sampled_seen += 1;
+                    }
+                }
+            });
+        }
+    }
+    assert!(exact_checks > 2000, "{exact_checks}");
+    assert!(
+        sampled_seen > 0,
+        "cap never hit: test does not exercise sampling"
+    );
+}
+
+/// Same check with a large cap and the uniform prior on shorter games.
+#[test]
+fn truth_in_exact_belief_uniform_prior_large_cap() {
+    let c = BeliefConfig {
+        max_states: 400_000,
+        prior: PriorConfig::uniform(),
+        ..BeliefConfig::default()
+    };
+    for seed in 0..6u64 {
+        play(1000 + seed, Mover::Random, &c, 24, |game, beliefs| {
+            for b in beliefs {
+                if b.is_exact() {
+                    assert!(eval::contains(b, game.position()));
+                }
+            }
+        });
+    }
+}
+
+/// The prefiltered expansion equals the naive "make every move and compare
+/// observations" filter (same children, same order, same weights).
+#[test]
+fn prefiltered_expansion_matches_naive() {
+    let prior = UniformPrior;
+    let soft = PriorConfig::default().build();
+    let mut compared = 0;
+    for seed in 0..12u64 {
+        let mut game = Game::new().with_max_plies(70);
+        let mut rng = Rng::new(seed);
+        let me = if seed % 2 == 0 {
+            Color::White
+        } else {
+            Color::Black
+        };
+        let mut b = Belief::new(me, cfg(20_000));
+        b.update(&game.observation(me));
+        let mover = if seed % 3 == 0 {
+            Mover::SemiGreedy
+        } else {
+            Mover::Random
+        };
+        while !game.is_over() {
+            let side = game.side_to_move();
+            let m = pick(&game.observation(side), mover, &mut rng);
+            let parents: Vec<Position> = b.states().to_vec();
+            let pw: Vec<f64> = b.weights().to_vec();
+            game.push(m).unwrap();
+            let obs = game.observation(me);
+            if side != me {
+                for pr in [&prior as &dyn fow_belief::MovePrior, soft.as_ref()] {
+                    let mut fast = ExpandCtx::new(&obs, pr);
+                    let mut a = Batch::default();
+                    fast.expand_slice(&parents, &pw, 0, &mut a);
+                    fast.naive = true;
+                    let mut n = Batch::default();
+                    fast.expand_slice(&parents, &pw, 0, &mut n);
+                    let key = |b: &Batch| {
+                        b.entries
+                            .iter()
+                            .map(|e| (e.a, e.b, e.k, e.w.to_bits()))
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(key(&a), key(&n), "seed {seed} ply {}", game.ply());
+                    assert!(a.counts.built <= n.counts.built);
+                    assert_eq!(a.counts.consistent, n.counts.consistent);
+                    // Exact 128-bit keys and verified hashes merge identically.
+                    fast.naive = false;
+                    fast.key_kind = KeyKind::Hash;
+                    let mut h = Batch::default();
+                    fast.expand_slice(&parents, &pw, 0, &mut h);
+                    let src = Sources {
+                        parents: &parents,
+                        pool: &[],
+                    };
+                    let canon = |entries: Vec<fow_belief::key::Entry>, kind| {
+                        let g = group_entries(entries, src, kind);
+                        let (s, w) = materialize_entries(&g, src);
+                        let mut v: Vec<(String, u64)> = s
+                            .iter()
+                            .map(|p| p.to_fen())
+                            .zip(w.iter().map(|x| x.to_bits()))
+                            .collect();
+                        v.sort();
+                        v
+                    };
+                    assert_eq!(
+                        canon(a.entries, KeyKind::Exact),
+                        canon(h.entries, KeyKind::Hash)
+                    );
+                    compared += 1;
+                }
+            }
+            b.update(&obs);
+        }
+    }
+    assert!(compared > 100);
+}
+
+fn run_stream(stream: &[Observation], me: Color, c: &BeliefConfig) -> Belief {
+    let mut b = Belief::new(me, c.clone());
+    for o in stream {
+        b.update(o);
+    }
+    b
+}
+
+fn fingerprint(b: &Belief) -> (Vec<String>, Vec<u64>, BeliefStatus) {
+    (
+        b.states().iter().map(|s| s.to_fen()).collect(),
+        b.weights().iter().map(|w| w.to_bits()).collect(),
+        b.status(),
+    )
+}
+
+/// (b) Determinism: same stream twice, and 1 thread vs 4 threads, give
+/// bit-identical states and weights (including after resampling and
+/// recovery).
+#[test]
+fn deterministic_across_runs_and_thread_counts() {
+    for (seed, max_states) in [(3u64, 4_000usize), (11, 50_000), (5, 6)] {
+        let mut game = Game::new().with_max_plies(60);
+        let mut rng = Rng::new(seed);
+        let mut streams: [Vec<Observation>; 2] = [vec![], vec![]];
+        for c in Color::ALL {
+            streams[c.index()].push(game.observation(c));
+        }
+        while !game.is_over() {
+            let side = game.side_to_move();
+            let m = pick(&game.observation(side), Mover::Random, &mut rng);
+            game.push(m).unwrap();
+            for c in Color::ALL {
+                streams[c.index()].push(game.observation(c));
+            }
+        }
+        let c = BeliefConfig {
+            max_states,
+            seed: 42,
+            parallel_threshold: 1, // force the parallel paths
+            ..BeliefConfig::default()
+        };
+        for me in Color::ALL {
+            let s = &streams[me.index()];
+            let pool1 = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            let pool4 = rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap();
+            let a = pool1.install(|| run_stream(s, me, &c));
+            let b = pool4.install(|| run_stream(s, me, &c));
+            let d = run_stream(s, me, &c);
+            let seq = run_stream(
+                s,
+                me,
+                &BeliefConfig {
+                    parallel_threshold: usize::MAX,
+                    ..c.clone()
+                },
+            );
+            let fa = fingerprint(&a);
+            assert_eq!(fa, fingerprint(&b), "1 vs 4 threads, seed {seed}");
+            assert_eq!(fa, fingerprint(&d), "default pool, seed {seed}");
+            assert_eq!(fa, fingerprint(&seq), "sequential, seed {seed}");
+            assert_eq!(a.stats().resamples, b.stats().resamples);
+            let m1 = a.marginals();
+            let m4 = pool4.install(|| b.marginals());
+            assert_eq!(m1, m4);
+            assert_eq!(a.entropy().to_bits(), b.entropy().to_bits());
+            let s1 = a.sample_seeded(10, 7);
+            let s4 = b.sample_seeded(10, 7);
+            assert_eq!(s1, s4);
+            if max_states >= 50_000 {
+                assert_ne!(a.status(), BeliefStatus::Approximate);
+            }
+        }
+    }
+}
+
+/// (c) Recovery: with a tiny cap the true state is lost and P empties;
+/// recovery must always leave a non-empty P consistent with the current
+/// observation.
+#[test]
+fn recovery_always_nonempty_and_consistent() {
+    let mut total_replays = 0;
+    let mut total_constraint = 0;
+    for (max_states, replays) in [(4usize, 2u32), (16, 0), (64, 1)] {
+        let c = BeliefConfig {
+            max_states,
+            replay_attempts: replays,
+            recovery_samples: 64,
+            ..BeliefConfig::default()
+        };
+        for seed in 0..16u64 {
+            let mover = if seed % 2 == 0 {
+                Mover::Random
+            } else {
+                Mover::SemiGreedy
+            };
+            let mut last: Option<[Belief; 2]> = None;
+            play(500 + seed, mover, &c, 120, |game, beliefs| {
+                for b in beliefs {
+                    let obs = game.observation(b.me());
+                    if game.is_over() {
+                        continue;
+                    }
+                    assert!(
+                        !b.is_empty(),
+                        "empty P at ply {} ({:?})",
+                        game.ply(),
+                        b.stats()
+                    );
+                    assert!(b.len() <= max_states.max(64));
+                    assert_consistent(b, &obs);
+                }
+                last = Some(beliefs.clone());
+            });
+            for b in last.unwrap().iter() {
+                let st = b.stats();
+                total_replays += st.replay_recoveries + st.failed_replays;
+                total_constraint += st.constraint_recoveries;
+            }
+        }
+    }
+    assert!(total_constraint > 0, "constraint sampling never exercised");
+    assert!(total_replays > 0, "replay never exercised");
+}
+
+/// Constraint sampling from scratch (an observation stream with a gap
+/// forces it) yields states consistent with the observation.
+#[test]
+fn gap_triggers_constraint_sampling() {
+    for seed in 0..20u64 {
+        let mut game = Game::new();
+        let mut rng = Rng::new(seed);
+        for _ in 0..(10 + seed as usize * 3) {
+            if game.is_over() {
+                break;
+            }
+            let side = game.side_to_move();
+            let m = pick(&game.observation(side), Mover::Random, &mut rng);
+            game.push(m).unwrap();
+        }
+        if game.is_over() {
+            continue;
+        }
+        for me in Color::ALL {
+            let mut b = Belief::new(me, cfg(10_000));
+            let obs = game.observation(me);
+            b.update(&obs); // skips plies
+            assert_eq!(b.status(), BeliefStatus::Approximate);
+            assert!(!b.is_empty());
+            assert_eq!(b.stats().gaps, 1);
+            assert_consistent(&b, &obs);
+        }
+    }
+}
+
+/// (e) Regression: 1.e4 from White's view. Before Black's reply |P| = 1;
+/// after it, |P| = number of Black replies consistent with White's
+/// observation (computed independently).
+#[test]
+fn e4_regression() {
+    let e4 = Move::from_uci("e2e4").unwrap();
+    let after_e4 = Position::startpos().after(e4);
+    let mut checked = 0;
+    for reply in after_e4.legal_moves().iter().copied() {
+        for prior in [PriorConfig::default(), PriorConfig::uniform()] {
+            let mut game = Game::new();
+            let mut b = Belief::new(
+                Color::White,
+                BeliefConfig {
+                    prior,
+                    ..BeliefConfig::default()
+                },
+            );
+            b.update(&game.observation(Color::White));
+            b.update(&game.observation(Color::White)); // idempotent
+            assert_eq!(b.len(), 1);
+            game.push(e4).unwrap();
+            b.update(&game.observation(Color::White));
+            assert_eq!(b.len(), 1);
+            assert!(b.is_exact());
+            assert!(eval::contains(&b, game.position()));
+            game.push(reply).unwrap();
+            let obs = game.observation(Color::White);
+            b.update(&obs);
+            let expected: Vec<Position> = after_e4
+                .legal_moves()
+                .iter()
+                .map(|&m| after_e4.after(m))
+                .filter(|c| c.observation(Color::White).same_info(&obs))
+                .collect();
+            assert_eq!(b.len(), expected.len(), "reply {reply}");
+            for e in &expected {
+                assert!(b.states().iter().any(|s| s == e));
+            }
+            assert!(b.is_exact());
+            if prior.kind == fow_belief::PriorKind::Uniform {
+                for &w in b.weights() {
+                    assert!((w - 1.0 / expected.len() as f64).abs() < 1e-12);
+                }
+            }
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 40);
+    // A quiet reply in the fog: 1.e4 h6 leaves many candidates.
+    let mut game = Game::new();
+    let mut b = Belief::new(Color::White, BeliefConfig::default());
+    game.push(e4).unwrap();
+    b.update(&game.observation(Color::White));
+    game.push(Move::from_uci("h7h6").unwrap()).unwrap();
+    b.update(&game.observation(Color::White));
+    assert!(b.len() > 10, "{}", b.len());
+    let e = b.entropy();
+    assert!(e > 0.0 && e <= (b.len() as f64).ln() + 1e-12);
+}
+
+/// Black's view: belief after White's first move.
+#[test]
+fn black_first_reply_counts() {
+    for first in ["e2e4", "g1f3", "a2a3", "d2d4"] {
+        let m = Move::from_uci(first).unwrap();
+        let mut game = Game::new();
+        let mut b = Belief::new(Color::Black, BeliefConfig::default());
+        b.update(&game.observation(Color::Black));
+        game.push(m).unwrap();
+        let obs = game.observation(Color::Black);
+        b.update(&obs);
+        let start = Position::startpos();
+        let expected = start
+            .legal_moves()
+            .iter()
+            .filter(|&&mm| start.after(mm).observation(Color::Black).same_info(&obs))
+            .count();
+        assert_eq!(b.len(), expected, "{first}");
+        assert!(eval::contains(&b, game.position()));
+    }
+}
+
+/// Marginals are probabilities and agree with the states.
+#[test]
+fn marginals_and_sampling() {
+    let c = cfg(50_000);
+    play(77, Mover::Random, &c, 30, |game, beliefs| {
+        for b in beliefs {
+            if b.is_empty() {
+                continue;
+            }
+            let m = b.marginals();
+            for sq in 0..64 {
+                let occ: f64 = m.enemy_occupied(sq);
+                let own = (b.states()[0].occupancy(b.me()) >> sq) & 1 == 1;
+                let total = occ + m.empty[sq] + if own { 1.0 } else { 0.0 };
+                assert!((total - 1.0).abs() < 1e-9, "sq {sq}: {total}");
+            }
+            let mut rng = Rng::new(game.ply() as u64);
+            let k = 5.min(b.len());
+            let s = b.sample(k, &mut rng);
+            assert_eq!(s.len(), k);
+            for i in 0..s.len() {
+                for j in 0..i {
+                    assert_ne!(s[i].0, s[j].0);
+                }
+            }
+        }
+    });
+}
+
+/// Starting from a public FEN position (the second one gives Black 18
+/// pieces, exercising the hash-key fallback of White's belief).
+#[test]
+fn from_fen_start() {
+    for (fen, seed) in [
+        (
+            "r3k2r/pppq1ppp/2n2n2/3pp3/3PP3/2N2N2/PPPQ1PPP/R3K2R w KQkq - 0 8",
+            0u64,
+        ),
+        (
+            "r3k2r/pppq1ppp/2n2n2/3pp3/3PP3/2N2N2/PPPQ1PPP/R3K2R w KQkq - 0 8",
+            1,
+        ),
+        (
+            "r3k2r/pppq1ppp/2n2n2/3pp3/3PP3/2N2N2/PPPQ1PPP/R3K2R w KQkq - 0 8",
+            2,
+        ),
+        (
+            "rnbqkbnr/pppppppp/pp6/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            3,
+        ),
+        (
+            "rnbqkbnr/pppppppp/pp6/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            4,
+        ),
+        (
+            "rnbqkbnr/pppppppp/pp6/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            5,
+        ),
+    ] {
+        let start = Position::from_fen(fen).unwrap();
+        let mut game = Game::from_fen(fen).unwrap().with_max_plies(40);
+        let mut rng = Rng::new(seed);
+        let mut bs = [
+            Belief::from_start_position(Color::White, start.clone(), cfg(50_000)),
+            Belief::from_start_position(Color::Black, start.clone(), cfg(50_000)),
+        ];
+        while !game.is_over() {
+            let side = game.side_to_move();
+            let m = pick(&game.observation(side), Mover::SemiGreedy, &mut rng);
+            game.push(m).unwrap();
+            for b in bs.iter_mut() {
+                let obs = game.observation(b.me());
+                b.update(&obs);
+                if !game.is_over() {
+                    assert_consistent(b, &obs);
+                }
+                if b.is_exact() {
+                    assert!(eval::contains(b, game.position()));
+                }
+            }
+        }
+    }
+}

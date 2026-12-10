@@ -1,0 +1,13 @@
+[package]
+name = "fow-agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Strong Fog of War agents (E4 Bayesian, E5 PIMC search), search oracle, and the full engine registry"
+
+[dependencies]
+fow-core = { path = "../fow-core" }
+fow-engine = { path = "../fow-engine" }
+fow-belief = { path = "../fow-belief" }
+fow-search = { path = "../fow-search" }
+rayon = "1"

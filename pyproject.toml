@@ -1,0 +1,39 @@
+[build-system]
+requires = ["maturin>=1.9.4,<2"]
+build-backend = "maturin"
+
+[project]
+name = "fogchess"
+description = "Fog of War chess: Rust rules engine with Python bindings and RL environments"
+readme = "python/README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dynamic = ["version"]
+dependencies = ["numpy>=1.21"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Games/Entertainment :: Board Games",
+]
+
+[project.optional-dependencies]
+gym = ["gymnasium>=0.29"]
+test = ["pytest>=7", "gymnasium>=0.29"]
+
+[tool.maturin]
+manifest-path = "crates/fow-py/Cargo.toml"
+python-source = "python"
+module-name = "fogchess._fogchess"
+bindings = "pyo3"
+# Extension modules must not link libpython. maturin >= 1.9.4 already sets
+# PYO3_BUILD_EXTENSION_MODULE; the feature is a fallback for older versions
+# and is deliberately *not* a Cargo default (it would break `cargo test`).
+features = ["extension-module"]
+strip = true
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]
+cache_dir = "python/.pytest_cache"

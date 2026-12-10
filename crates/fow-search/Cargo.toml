@@ -1,0 +1,9 @@
+[package]
+name = "fow-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Perfect-information alpha-beta search with king-capture rules"
+
+[dependencies]
+fow-core = { path = "../fow-core" }

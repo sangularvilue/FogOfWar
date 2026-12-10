@@ -1,0 +1,9 @@
+[package]
+name = "fow-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fog of War chess agents (E0-E5), agent trait, anti-cheat harness"
+
+[dependencies]
+fow-core = { path = "../fow-core" }

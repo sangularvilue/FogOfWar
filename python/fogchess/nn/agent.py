@@ -1,0 +1,161 @@
+"""``NNAgent``: a trained :class:`~fogchess.nn.model.FogNet` behind the
+``Opponent`` protocol (``reset(color, seed)``, ``observe(obs)``,
+``act(obs) -> action``).
+
+The agent's only inputs are its own :class:`fogchess.Observation` objects:
+they go through a :class:`fogchess.FeatureEncoder` (the Rust code that wrote
+the training data) and the network sees ``planes_u8()`` — exactly the
+quantised planes it was trained on, converted by the same ``x / 255`` in
+:meth:`FogNet.forward`. Passing anything but an ``Observation`` raises
+``TypeError``.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any, Dict, Optional, Tuple, Union
+
+import numpy as np
+import torch
+
+import fogchess as fc
+
+from .model import FogNet, ModelConfig, VALUE_CLASSES
+
+
+def load_checkpoint(path: Union[str, os.PathLike], device: Any = "cpu") -> Tuple[FogNet, Dict[str, Any]]:
+    """Loads a ``train.py`` checkpoint; returns ``(model in eval mode, checkpoint dict)``.
+
+    Refuses checkpoints whose feature version / plane count differs from
+    what this build's :class:`fogchess.FeatureEncoder` computes."""
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    if ckpt.get("format") != "fogchess-nn":
+        raise ValueError(f"{path}: not a fogchess-nn checkpoint")
+    cfg = ModelConfig.from_dict(ckpt["model_config"])
+    if cfg.features_version != fc.FEATURES_VERSION or cfg.in_planes != fc.NUM_FEATURE_PLANES:
+        raise ValueError(
+            f"{path}: trained on feature set v{cfg.features_version} ({cfg.in_planes} planes) but this "
+            f"build computes v{fc.FEATURES_VERSION} ({fc.NUM_FEATURE_PLANES} planes)"
+        )
+    model = FogNet(cfg)
+    model.load_state_dict(ckpt["state_dict"])
+    model.to(device).eval()
+    return model, ckpt
+
+
+def _check_obs(obs: Any, who: str) -> fc.Observation:
+    if not isinstance(obs, fc.Observation):
+        raise TypeError(
+            f"{who} accepts only fogchess.Observation objects, got {type(obs).__name__} "
+            "(agents must never receive the referee Game)"
+        )
+    return obs
+
+
+class NNAgent:
+    """Plays with a trained network.
+
+    * ``checkpoint``: path of a ``train.py`` checkpoint, or ``(model, ckpt)``
+      from :func:`load_checkpoint` (to share one model between agents).
+    * ``temperature``: 0 plays the arg-max legal action; ``T > 0`` samples
+      ``softmax(logits / T)`` over the legal actions with the agent's seeded RNG.
+    """
+
+    def __init__(
+        self,
+        checkpoint: Union[str, os.PathLike, Tuple[FogNet, Dict[str, Any]]],
+        device: Any = "cpu",
+        temperature: float = 0.0,
+        seed: Optional[int] = None,
+        name: Optional[str] = None,
+    ):
+        if isinstance(checkpoint, tuple):
+            self.model, self.ckpt = checkpoint
+            self.model.to(device).eval()
+        else:
+            self.model, self.ckpt = load_checkpoint(checkpoint, device)
+        self.device = torch.device(device)
+        self.temperature = float(temperature)
+        self.seed = seed
+        self.encoder = fc.FeatureEncoder()
+        self.color: Optional[int] = None
+        self._rng = np.random.default_rng(seed)
+        self._last: Optional[fc.Observation] = None
+        self._last_out: Optional[Dict[str, np.ndarray]] = None
+        self.name = name or f"nn({os.path.basename(str(checkpoint)) if not isinstance(checkpoint, tuple) else 'model'},T={self.temperature:g})"
+
+    # -- Opponent protocol --------------------------------------------------
+
+    def reset(self, color: int, seed: Optional[int] = None) -> None:
+        self.color = int(color)
+        self.encoder.reset(self.color)
+        self._rng = np.random.default_rng(seed if seed is not None else self.seed)
+        self._last = None
+        self._last_out = None
+
+    def observe(self, obs: fc.Observation) -> None:
+        _check_obs(obs, "NNAgent.observe")
+        if self.color is None:
+            self.reset(obs.observer)
+        if obs == self._last:
+            return
+        self.encoder.observe(obs)
+        self._last = obs
+
+    def act(self, obs: fc.Observation) -> int:
+        probs = self.policy(obs)
+        if self.temperature <= 0:
+            return int(np.argmax(probs))
+        legal = np.flatnonzero(probs > 0)
+        p = probs[legal].astype(np.float64)
+        return int(self._rng.choice(legal, p=p / p.sum()))
+
+    # -- inspection ---------------------------------------------------------
+
+    @torch.no_grad()
+    def evaluate(self, obs: fc.Observation) -> Dict[str, np.ndarray]:
+        """Raw network outputs for ``obs`` (fed first if it is new):
+        ``policy`` logits (4672,), ``value`` probabilities (win, draw, loss),
+        ``belief`` probabilities (7, 8, 8)."""
+        _check_obs(obs, "NNAgent.evaluate")
+        self.observe(obs)
+        x = torch.from_numpy(self.encoder.planes_u8()[None]).to(self.device)
+        out = self.model(x)
+        res = {
+            "policy": out["policy"][0].float().cpu().numpy(),
+            "value": torch.softmax(out["value"][0].float(), 0).cpu().numpy(),
+            "belief": torch.softmax(out["belief"][0].float(), 0).cpu().numpy(),
+        }
+        self._last_out = res
+        return res
+
+    def policy(self, obs: fc.Observation) -> np.ndarray:
+        """Dense float32 ``(4672,)`` move distribution over the legal actions
+        (one-hot on the arg-max for ``temperature == 0``)."""
+        _check_obs(obs, "NNAgent.policy")
+        if obs.is_terminal or not obs.is_my_turn:
+            raise ValueError("NNAgent: no decision to make for this observation")
+        logits = self.evaluate(obs)["policy"]
+        legal = np.asarray(obs.legal_actions(), dtype=np.int64)
+        z = logits[legal].astype(np.float64)
+        probs = np.zeros(fc.NUM_ACTIONS, np.float32)
+        if self.temperature <= 0:
+            probs[legal[int(np.argmax(z))]] = 1.0
+        else:
+            z = (z - z.max()) / self.temperature
+            e = np.exp(z)
+            probs[legal] = e / e.sum()
+        return probs
+
+    def value(self, obs: fc.Observation) -> Dict[str, float]:
+        v = self.evaluate(obs)["value"]
+        return dict(zip(VALUE_CLASSES, map(float, v)), score=float(v[0] + 0.5 * v[1]))
+
+    def last_info(self) -> Optional[Dict[str, Any]]:
+        if self._last_out is None:
+            return None
+        v = self._last_out["value"]
+        return {"value": float(v[0] + 0.5 * v[1]), "belief_size": None, "notes": ""}
+
+    def __repr__(self) -> str:
+        return f"NNAgent({self.name})"

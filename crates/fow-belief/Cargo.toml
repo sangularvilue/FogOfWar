@@ -1,0 +1,10 @@
+[package]
+name = "fow-belief"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Belief tracking over hidden Fog of War chess states"
+
+[dependencies]
+fow-core = { path = "../fow-core" }
+rayon = "1"

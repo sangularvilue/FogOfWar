@@ -1,0 +1,78 @@
+//! Python bindings for fogchess: the `fogchess._fogchess` extension module
+//! (built with maturin; see `pyproject.toml` and `python/README.md`).
+//!
+//! Information isolation (DESIGN.md): playing agents get [`PyObservation`]s
+//! only. The true board is reachable only through the referee
+//! [`PyGame`] (`fogchess.Game`), whose board-revealing methods are labelled
+//! REFEREE ONLY; the Python environments never hand a `Game` to an agent.
+//!
+//! Exposed to Python:
+//!
+//! | name | |
+//! |---|---|
+//! | `Game` | referee: true position, legality, outcome, observations, training labels |
+//! | `Observation` | immutable per-player view; planes, legal moves/actions/mask, pickling |
+//! | `Outcome` | winner / reason / result of a finished game |
+//! | `IllegalMoveError` | subclass of `ValueError` |
+//! | `stack_planes`, `stack_masks`, `encode_batch` | batched encoders |
+//! | `Engine` | a Rust engine (fow-engine) behind the `Opponent` protocol; observations only |
+//! | `FeatureEncoder` | fow-data NN features from one player's observation stream |
+//! | `generate_games` | parallel engine-vs-engine imitation data (GIL released) |
+//! | `engine_names`, `engine_help` | the engines `Engine` / `generate_games` accept |
+//! | `NUM_PLANES`, `NUM_ACTIONS`, `NUM_FEATURE_PLANES`, `FEATURES_VERSION`, `FEATURE_PLANE_NAMES`, `WHITE`, `BLACK`, `START_FEN` | constants |
+//!
+//! Agents are constructed in exactly one place, [`agents::build_agent`].
+//!
+//! The crate is also an `rlib` so that future Rust-side bindings (batched
+//! environments) can live in this same extension module and share the
+//! `Observation`/`Game` classes ([`PyObservation::inner`],
+//! [`PyGame::inner`]).
+
+pub mod agents;
+mod batch;
+pub mod codec;
+mod datagen;
+mod features;
+mod game;
+mod observation;
+mod outcome;
+pub mod tensors;
+mod util;
+
+pub use agents::{build_agent, PyEngine};
+pub use features::PyFeatureEncoder;
+
+pub use game::PyGame;
+pub use observation::{ascii_board, PyObservation};
+pub use outcome::PyOutcome;
+pub use util::IllegalMoveError;
+
+use pyo3::prelude::*;
+
+#[pymodule]
+fn _fogchess(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
+    m.add_class::<PyGame>()?;
+    m.add_class::<PyObservation>()?;
+    m.add_class::<PyOutcome>()?;
+    m.add("IllegalMoveError", py.get_type::<IllegalMoveError>())?;
+    m.add_function(wrap_pyfunction!(batch::stack_planes, m)?)?;
+    m.add_function(wrap_pyfunction!(batch::stack_masks, m)?)?;
+    m.add_function(wrap_pyfunction!(batch::encode_batch, m)?)?;
+    m.add_class::<PyEngine>()?;
+    m.add_class::<PyFeatureEncoder>()?;
+    m.add_function(wrap_pyfunction!(datagen::generate_games, m)?)?;
+    m.add_function(wrap_pyfunction!(agents::engine_names, m)?)?;
+    m.add_function(wrap_pyfunction!(agents::engine_help, m)?)?;
+    m.add("NUM_FEATURE_PLANES", fow_data::NUM_FEATURE_PLANES)?;
+    m.add("FEATURES_VERSION", fow_data::FEATURES_VERSION)?;
+    m.add("FEATURE_PLANE_NAMES", fow_data::PLANE_NAMES.to_vec())?;
+    m.add("NUM_PLANES", fow_core::NUM_PLANES)?;
+    m.add("NUM_ACTIONS", fow_core::NUM_ACTIONS)?;
+    m.add("WHITE", fow_core::Color::White.index())?;
+    m.add("BLACK", fow_core::Color::Black.index())?;
+    m.add("START_FEN", fow_core::START_FEN)?;
+    m.add("OBS_BYTES_LEN", codec::OBS_BYTES_LEN)?;
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    Ok(())
+}

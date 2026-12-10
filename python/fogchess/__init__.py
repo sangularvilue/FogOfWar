@@ -1,0 +1,103 @@
+"""fogchess: Fog of War chess (Rust core) for Python.
+
+Information isolation
+---------------------
+Playing agents must only ever receive :class:`Observation` objects. The true
+board is reachable only through the referee :class:`Game` (whose
+board-revealing methods are documented as REFEREE ONLY). The environments in
+:mod:`fogchess.env` never pass a ``Game`` (or anything derived from the true
+board) to an agent.
+
+Quick reference
+---------------
+``Game(fen=None, max_plies=None)``      referee (true board; never give to agents)
+``Observation``                         one player's view (immutable, picklable)
+``Outcome``                             winner / reason / result of a finished game
+``stack_planes`` / ``stack_masks``      batched NN encoders
+``FogChessEnv``                         two-player turn-based environment
+``SingleAgentEnv``                      gym-style env vs an ``Opponent``
+``Engine(spec, seed=0)``                Rust engine (random/greedy/scout/guardian) as an ``Opponent``
+``FeatureEncoder``                      NN input features from one player's observation stream
+``generate_games``                      parallel engine-vs-engine imitation data (dict of arrays)
+``fogchess.nn``                         PyTorch model / training / NNAgent (needs torch; import explicitly)
+"""
+
+from ._fogchess import (
+    BLACK,
+    FEATURE_PLANE_NAMES,
+    FEATURES_VERSION,
+    NUM_ACTIONS,
+    NUM_FEATURE_PLANES,
+    NUM_PLANES,
+    OBS_BYTES_LEN,
+    START_FEN,
+    WHITE,
+    Engine,
+    FeatureEncoder,
+    Game,
+    IllegalMoveError,
+    Observation,
+    Outcome,
+    __version__,
+    encode_batch,
+    engine_help,
+    engine_names,
+    generate_games,
+    stack_masks,
+    stack_planes,
+)
+from .env import (
+    HAS_GYMNASIUM,
+    CallableOpponent,
+    FogChessEnv,
+    Opponent,
+    RandomOpponent,
+    SingleAgentEnv,
+    as_opponent,
+    play_game,
+    render_observation,
+)
+
+__all__ = [
+    "BLACK",
+    "FEATURE_PLANE_NAMES",
+    "FEATURES_VERSION",
+    "HAS_GYMNASIUM",
+    "NUM_ACTIONS",
+    "NUM_FEATURE_PLANES",
+    "NUM_PLANES",
+    "OBS_BYTES_LEN",
+    "START_FEN",
+    "WHITE",
+    "CallableOpponent",
+    "Engine",
+    "FeatureEncoder",
+    "FogChessEnv",
+    "Game",
+    "IllegalMoveError",
+    "Observation",
+    "Opponent",
+    "Outcome",
+    "RandomOpponent",
+    "SingleAgentEnv",
+    "__version__",
+    "as_opponent",
+    "encode_batch",
+    "engine_help",
+    "engine_names",
+    "generate_games",
+    "play_game",
+    "render_observation",
+    "stack_masks",
+    "stack_planes",
+]
+
+
+def __getattr__(name):
+    # The gymnasium wrapper is optional: resolve it lazily so that importing
+    # fogchess never requires gymnasium.
+    if name == "SingleAgentGymEnv":
+        from . import env
+
+        return env.SingleAgentGymEnv
+    raise AttributeError(f"module 'fogchess' has no attribute {name!r}")

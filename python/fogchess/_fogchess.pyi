@@ -1,0 +1,164 @@
+"""Type stubs for the Rust extension ``fogchess._fogchess``.
+
+Orientation of every board-shaped array: ``[..., rank, file]`` from the
+observer's side — rank 0 is the observer's back rank (rows are flipped
+vertically for Black), file 0 is the a-file (never mirrored). Square names
+and UCI strings are always absolute.
+"""
+
+from typing import Iterable, Optional, Tuple
+
+import numpy as np
+import numpy.typing as npt
+
+NUM_PLANES: int  # 16
+NUM_ACTIONS: int  # 4672 (AlphaZero 8x8x73)
+WHITE: int  # 0
+BLACK: int  # 1
+START_FEN: str
+OBS_BYTES_LEN: int  # 115
+__version__: str
+
+class IllegalMoveError(ValueError):
+    """An illegal move/action was pushed, or the game is already over."""
+
+class Outcome:
+    """How a finished game ended (public: both players learn it)."""
+
+    def __init__(self, winner: Optional[int], reason: str) -> None: ...
+    @property
+    def winner(self) -> Optional[int]:
+        """0 (white), 1 (black) or None (draw)."""
+    @property
+    def reason(self) -> str:
+        """'king_captured', 'fifty_move', 'repetition', 'no_legal_moves' or 'max_plies'."""
+    @property
+    def result(self) -> str:
+        """'1-0', '0-1' or '1/2-1/2'."""
+    @property
+    def is_draw(self) -> bool: ...
+    @property
+    def is_truncation(self) -> bool:
+        """Draw by the configured ply cap (treat as truncation when training)."""
+    def score_for(self, color: int) -> float:
+        """1.0 / 0.5 / 0.0 from ``color``'s point of view."""
+    def reward_for(self, color: int) -> float:
+        """+1 / 0 / -1 from ``color``'s point of view."""
+    def to_dict(self) -> dict: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class Observation:
+    """One player's view of the game (immutable, hashable, picklable).
+
+    The only game information a playing agent may receive. Created by
+    ``Game.observation`` / ``Observation.from_bytes`` (no public constructor).
+    """
+
+    @property
+    def observer(self) -> int: ...
+    @property
+    def side_to_move(self) -> int: ...
+    @property
+    def ply(self) -> int: ...
+    @property
+    def is_my_turn(self) -> bool: ...
+    @property
+    def is_terminal(self) -> bool: ...
+    @property
+    def visible(self) -> npt.NDArray[np.bool_]:
+        """Bool (8, 8), observer orientation."""
+    def visible_squares(self) -> list[str]: ...
+    def is_visible(self, square: str) -> bool: ...
+    def own_pieces(self) -> dict[str, str]:
+        """{square: FEN letter} of the observer's pieces."""
+    def visible_enemy_pieces(self) -> dict[str, str]:
+        """{square: FEN letter} of enemy pieces on visible squares."""
+    def known_piece_at(self, square: str) -> Optional[str]: ...
+    @property
+    def own_castling(self) -> Tuple[bool, bool]:
+        """(kingside, queenside) castling rights still held."""
+    @property
+    def castle_legal(self) -> Tuple[bool, bool]:
+        """(kingside, queenside) castling legal now if the observer were to move."""
+    @property
+    def ep_square(self) -> Optional[str]: ...
+    @property
+    def last_own_move(self) -> Optional[str]: ...
+    @property
+    def outcome(self) -> Optional[Outcome]: ...
+    def bitboards(self) -> Tuple[int, list[int], list[int]]:
+        """(visible, own[P..K], enemy_visible[P..K]) as absolute u64 bitboards."""
+    def planes(self) -> npt.NDArray[np.float32]:
+        """Float32 (16, 8, 8): own P..K, visible enemy P..K, visible, K-right, Q-right, ones."""
+    def legal_moves(self) -> list[str]: ...
+    def legal_actions(self) -> list[int]: ...
+    def legal_action_mask(self) -> npt.NDArray[np.bool_]:
+        """Bool (4672,)."""
+    def action_to_move(self, action: int, legal_only: bool = False) -> Optional[str]: ...
+    def move_to_action(self, uci: str) -> int: ...
+    def same_info(self, other: Observation) -> bool:
+        """Equal in every field except ply, last_own_move and outcome."""
+    def to_bytes(self) -> bytes: ...
+    @staticmethod
+    def from_bytes(data: bytes) -> Observation: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class Game:
+    """The referee. REFEREE ONLY: holds the true board; give agents only
+    ``game.observation(color)``."""
+
+    def __init__(self, fen: Optional[str] = None, max_plies: Optional[int] = None) -> None: ...
+    @staticmethod
+    def from_moves(
+        moves: list[str], fen: Optional[str] = None, max_plies: Optional[int] = None
+    ) -> Game: ...
+    def fen(self) -> str: ...
+    def start_fen(self) -> str: ...
+    @property
+    def turn(self) -> int: ...
+    @property
+    def ply(self) -> int: ...
+    @property
+    def max_plies(self) -> Optional[int]: ...
+    @property
+    def halfmove_clock(self) -> int: ...
+    def repetition_count(self) -> int: ...
+    def legal_moves(self) -> list[str]: ...
+    def legal_actions(self) -> list[int]: ...
+    def push(self, uci: str) -> None: ...
+    def push_action(self, action: int) -> str:
+        """Plays the legal move with this action index; returns its UCI."""
+    def observation(self, color: int) -> Observation: ...
+    def observations(self) -> Tuple[Observation, Observation]:
+        """(white_observation, black_observation)."""
+    @property
+    def outcome(self) -> Optional[Outcome]: ...
+    def is_over(self) -> bool: ...
+    def result(self) -> Optional[str]: ...
+    def moves(self) -> list[str]: ...
+    def copy(self) -> Game: ...
+    def piece_at(self, square: str) -> Optional[str]: ...
+    def board(self) -> dict[str, str]: ...
+    def true_board_planes(self, color: int) -> npt.NDArray[np.float32]:
+        """REFEREE / TRAINING-LABEL ONLY. Float32 (12, 8, 8): own P..K, enemy P..K."""
+    def hidden_enemy_planes(self, color: int) -> npt.NDArray[np.float32]:
+        """REFEREE / TRAINING-LABEL ONLY. Float32 (6, 8, 8): enemy P..K on fogged squares."""
+
+def stack_planes(
+    observations: Iterable[Observation], out: Optional[npt.NDArray[np.float32]] = None
+) -> npt.NDArray[np.float32]:
+    """(N, 16, 8, 8). ``out``: reusable float32 C-contiguous buffer of exactly that shape."""
+
+def stack_masks(
+    observations: Iterable[Observation], out: Optional[npt.NDArray[np.bool_]] = None
+) -> npt.NDArray[np.bool_]:
+    """(N, 4672). ``out``: reusable bool C-contiguous buffer of exactly that shape."""
+
+def encode_batch(
+    observations: Iterable[Observation],
+    planes_out: Optional[npt.NDArray[np.float32]] = None,
+    masks_out: Optional[npt.NDArray[np.bool_]] = None,
+) -> Tuple[npt.NDArray[np.float32], npt.NDArray[np.bool_]]:
+    """(planes (N, 16, 8, 8), masks (N, 4672))."""

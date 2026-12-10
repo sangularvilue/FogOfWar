@@ -1,0 +1,4 @@
+# Hardware popcount etc. on x86-64 Linux dev machines (portable to any x86-64 CPU from ~2009 on).
+# Apple-silicon builds are unaffected.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v2"]

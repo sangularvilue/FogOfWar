@@ -1,0 +1,10 @@
+[package]
+name = "fow-data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NN feature encoding and training-data generation for Fog of War chess"
+
+[dependencies]
+fow-core = { path = "../fow-core" }
+fow-engine = { path = "../fow-engine" }

@@ -1,0 +1,10 @@
+[package]
+name = "fow-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fog of War chess rules, visibility, observations and NN encodings"
+
+[dependencies]
+
+[dev-dependencies]

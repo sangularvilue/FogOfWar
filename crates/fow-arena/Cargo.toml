@@ -1,0 +1,14 @@
+[package]
+name = "fow-arena"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Engine-vs-engine matches, round robins, Elo, anti-cheat checks"
+
+[[bin]]
+name = "fow-arena"
+path = "src/main.rs"
+
+[dependencies]
+fow-core = { path = "../fow-core" }
+fow-engine = { path = "../fow-engine" }
