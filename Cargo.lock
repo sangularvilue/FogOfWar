@@ -104,6 +104,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fow-rl"
+version = "0.1.0"
+dependencies = [
+ "fow-agents",
+ "fow-core",
+ "fow-data",
+ "fow-engine",
+ "rayon",
+]
+
+[[package]]
 name = "fow-search"
 version = "0.1.0"
 dependencies = [

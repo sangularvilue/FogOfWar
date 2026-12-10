@@ -20,13 +20,14 @@
 //! | `generate_games` | parallel engine-vs-engine imitation data (GIL released) |
 //! | `engine_names`, `engine_help`, `engine_info` | the engines `Engine` / `generate_games` accept |
 //! | `Belief` | fow-belief tracker over one player's own observation stream; per-square marginals |
+//! | `VecEnv` | fow-rl batched RL environment: N learner games vs engine / external opponents (GIL released) |
 //! | `feature_plane_names`, `num_feature_planes` | plane names / count of a feature-set version |
 //! | `NUM_PLANES`, `NUM_ACTIONS`, `NUM_FEATURE_PLANES`, `FEATURES_VERSION`, `FEATURE_VERSIONS`, `FEATURE_PLANE_NAMES`, `DEFAULT_BELIEF_STATES`, `WHITE`, `BLACK`, `START_FEN` | constants (feature constants: the latest version, v2) |
 //!
 //! Agents are constructed in exactly one place, [`agents::build_agent`].
 //!
-//! The crate is also an `rlib` so that future Rust-side bindings (batched
-//! environments) can live in this same extension module and share the
+//! The crate is also an `rlib`; Rust-side bindings (the batched
+//! `VecEnv`) live in this same extension module and share the
 //! `Observation`/`Game` classes ([`PyObservation::inner`],
 //! [`PyGame::inner`]).
 
@@ -39,6 +40,7 @@ mod features;
 mod game;
 mod observation;
 mod outcome;
+mod rl;
 pub mod tensors;
 mod util;
 
@@ -49,6 +51,7 @@ pub use features::PyFeatureEncoder;
 pub use game::PyGame;
 pub use observation::{ascii_board, PyObservation};
 pub use outcome::PyOutcome;
+pub use rl::PyVecEnv;
 pub use util::IllegalMoveError;
 
 use pyo3::prelude::*;
@@ -70,6 +73,7 @@ fn _fogchess(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(agents::engine_help, m)?)?;
     m.add_function(wrap_pyfunction!(agents::engine_info, m)?)?;
     m.add_class::<PyBelief>()?;
+    m.add_class::<PyVecEnv>()?;
     m.add_function(wrap_pyfunction!(features::feature_plane_names, m)?)?;
     m.add_function(wrap_pyfunction!(features::num_feature_planes, m)?)?;
     m.add("NUM_FEATURE_PLANES", fow_data::NUM_FEATURE_PLANES)?;
