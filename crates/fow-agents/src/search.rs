@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use fow_belief::BeliefConfig;
 use fow_core::rng::Rng;
 use fow_core::{Color, Move, Observation, Position};
 use fow_engine::policy::sorted_moves;
@@ -52,8 +53,10 @@ engine_config! {
         kcworlds: usize = 512, "worlds used to estimate P(king capturable)";
         kcmix: bool = true, "Q = (1 - P_kc) * E[win prob | king safe after the move], with P_kc from kcworlds (false: plain mean over the searched worlds)";
         scale: f64 = 400.0, "win-probability logistic scale (cp per factor 10 of odds)";
-        states: usize = 100000, "belief cap max_states (resampled to half beyond)";
+        states: usize = 200000, "belief cap max_states (children of an expansion beyond it are resampled to half)";
         replays: u32 = 0, "belief replays per game after the (sampled) belief lost every state (0 = constraint sampling only)";
+        parents: usize = 50000, "belief max_parents: parents beyond this are resampled away before an opponent-ply expansion, after our own observation filtered them (0 = states)";
+        lookback: usize = 1, "belief lookback: state sets kept from before the last resamplings; when P empties it is regrown from them with the stored observations (0 = off)";
         prior: PriorChoice = PriorChoice::Fitted, "opponent model in the belief: uniform|softmax|fitted";
         mix: f32 = 0.0, "uniform mixing weight";
         threads: usize = 1, "worker threads for the world searches (results identical for any value)";
@@ -106,10 +109,24 @@ pub struct SearchAgent {
     last: Option<SearchDecision>,
 }
 
+impl SearchConfig {
+    /// The belief configuration this agent tracks with (seed set per game).
+    pub fn belief_config(&self) -> BeliefConfig {
+        crate::common::BeliefKnobs {
+            states: self.states,
+            parents: self.parents,
+            replays: self.replays,
+            lookback: self.lookback,
+            prior: self.prior,
+        }
+        .config()
+    }
+}
+
 impl SearchAgent {
     pub fn new(cfg: SearchConfig) -> SearchAgent {
         SearchAgent {
-            tracker: Tracker::new(cfg.states, cfg.prior, cfg.replays),
+            tracker: Tracker::with_config(cfg.belief_config()),
             cfg,
             seed: 0,
             rng: Rng::new(0),

@@ -64,6 +64,52 @@ impl FromStr for PriorChoice {
     }
 }
 
+/// The belief configuration of the agents' `states` / `prior` / `replays`
+/// parameters (everything else at the fow-belief defaults).
+pub fn belief_config(max_states: usize, prior: PriorChoice, replays: u32) -> BeliefConfig {
+    BeliefConfig {
+        max_states: max_states.max(16),
+        prior: prior.config(),
+        replay_attempts: replays.min(2),
+        max_total_replays: replays,
+        ..BeliefConfig::default()
+    }
+}
+
+/// The belief parameters of the belief-based agents (see their parameter
+/// docs); [`BeliefKnobs::config`] maps them onto a [`BeliefConfig`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BeliefKnobs {
+    /// `max_states`.
+    pub states: usize,
+    /// `max_parents` (0 = `states`, i.e. no delayed resampling).
+    pub parents: usize,
+    /// Total replays per game.
+    pub replays: u32,
+    /// Lookback snapshots (0 = off).
+    pub lookback: usize,
+    pub prior: PriorChoice,
+}
+
+impl BeliefKnobs {
+    pub fn config(&self) -> BeliefConfig {
+        let mut cfg = belief_config(self.states, self.prior, self.replays);
+        if self.parents > 0 && self.parents < cfg.max_states {
+            cfg.max_parents = Some(self.parents.max(16));
+            // Regrowths use the same parent cap (their children cap is
+            // 2 × max_states until our next observation has filtered them).
+            cfg.lookback_parents = cfg.max_parents;
+        }
+        cfg.lookback = self.lookback;
+        cfg
+    }
+}
+
+/// Seed of the belief of an agent seeded with `agent_seed`.
+pub fn belief_seed(agent_seed: u64) -> u64 {
+    mix_seed(agent_seed, 0xBE11_EF00)
+}
+
 /// The belief plus the current observation, fed only from `observe()`.
 pub struct Tracker {
     color: Color,
@@ -81,13 +127,13 @@ impl Tracker {
     /// belief loses every state (each replay re-runs the history from the
     /// last exact checkpoint; 0 = go straight to constraint sampling).
     pub fn new(max_states: usize, prior: PriorChoice, replays: u32) -> Tracker {
-        let cfg = BeliefConfig {
-            max_states: max_states.max(16),
-            prior: prior.config(),
-            replay_attempts: replays.min(2),
-            max_total_replays: replays,
-            ..BeliefConfig::default()
-        };
+        Tracker::with_config(belief_config(max_states, prior, replays))
+    }
+
+    /// Tracker with an explicit belief configuration (its `seed` is
+    /// replaced by one derived from the agent seed at every
+    /// [`Tracker::reset`]).
+    pub fn with_config(cfg: BeliefConfig) -> Tracker {
         Tracker {
             color: Color::White,
             belief: Belief::new(Color::White, cfg.clone()),
@@ -102,7 +148,7 @@ impl Tracker {
     pub fn reset(&mut self, color: Color, seed: u64) {
         self.color = color;
         let cfg = BeliefConfig {
-            seed: mix_seed(seed, 0xBE11_EF00),
+            seed: belief_seed(seed),
             ..self.cfg.clone()
         };
         self.belief = Belief::new(color, cfg);

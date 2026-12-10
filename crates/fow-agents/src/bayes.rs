@@ -24,6 +24,7 @@
 //! policy = softmax(Q / `temp`) mixed with `mix` uniform. Ignores
 //! `Limits` (it is a fixed one-ply evaluation).
 
+use fow_belief::BeliefConfig;
 use fow_core::rng::Rng;
 use fow_core::{Color, Move, Observation};
 use fow_engine::policy::sorted_moves;
@@ -48,8 +49,10 @@ engine_config! {
         scale: f64 = 400.0, "win-probability logistic scale (cp per factor 10 of odds)";
         temp: f32 = 0.0, "softmax temperature over Q (0 = uniform over the best)";
         mix: f32 = 0.0, "uniform mixing weight";
-        states: usize = 100000, "belief cap max_states (resampled to half beyond)";
+        states: usize = 200000, "belief cap max_states (children of an expansion beyond it are resampled to half)";
         replays: u32 = 0, "belief replays per game after the (sampled) belief lost every state (0 = constraint sampling only)";
+        parents: usize = 50000, "belief max_parents: parents beyond this are resampled away before an opponent-ply expansion, after our own observation filtered them (0 = states)";
+        lookback: usize = 1, "belief lookback: state sets kept from before the last resamplings; when P empties it is regrown from them with the stored observations (0 = off)";
         prior: PriorChoice = PriorChoice::Fitted, "opponent model in the belief: uniform|softmax|fitted";
     }
 }
@@ -95,10 +98,24 @@ fn entropy(ps: &[f64]) -> f64 {
         .sum()
 }
 
+impl BayesConfig {
+    /// The belief configuration this agent tracks with (seed set per game).
+    pub fn belief_config(&self) -> BeliefConfig {
+        crate::common::BeliefKnobs {
+            states: self.states,
+            parents: self.parents,
+            replays: self.replays,
+            lookback: self.lookback,
+            prior: self.prior,
+        }
+        .config()
+    }
+}
+
 impl BayesAgent {
     pub fn new(cfg: BayesConfig) -> BayesAgent {
         BayesAgent {
-            tracker: Tracker::new(cfg.states, cfg.prior, cfg.replays),
+            tracker: Tracker::with_config(cfg.belief_config()),
             cfg,
             seed: 0,
             rng: Rng::new(0),

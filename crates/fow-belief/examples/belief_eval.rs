@@ -333,7 +333,10 @@ fn main() {
     let tail_ms = |v: &[&Sample]| {
         let mut t: Vec<f64> = v.iter().map(|s| s.secs * 1e3).collect();
         t.sort_by(|a, b| a.total_cmp(b));
-        let q = |x: f64| t.get(((t.len().max(1) - 1) as f64 * x).round() as usize).copied();
+        let q = |x: f64| {
+            t.get(((t.len().max(1) - 1) as f64 * x).round() as usize)
+                .copied()
+        };
         (q(0.95).unwrap_or(0.0), t.last().copied().unwrap_or(0.0))
     };
     let (opp95, oppmax) = tail_ms(&opp);
