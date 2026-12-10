@@ -12,7 +12,8 @@ for training neural networks against it.
   behind the fog.
 * Engines: E0 random, E1 greedy, E2 scout, E3 guardian (heuristics),
   E4 bayes (belief + one-ply objective), E5 search (belief + determinized
-  alpha-beta), and a clearly-labelled cheating oracle as a ceiling reference.
+  alpha-beta), E6 issearch (E5 + observation-grouped subgames at the root),
+  and a clearly-labelled cheating oracle as a ceiling reference.
 
 See [DESIGN.md](DESIGN.md) for the rules, contracts, roadmap and lessons from
 prior work (the Obscuro paper and the obscuro-chess JS engine).
@@ -27,18 +28,33 @@ prior work (the Obscuro paper and the obscuro-chess JS engine).
 | E5 search vs E4 bayes | 73.2 ± 5.5% (+175 Elo) |
 | oracle-search (CHEATS: sees the true board) vs E5 search | 99.5% |
 | E5 search, re-tuned belief, vs E4 bayes | 80.0 ± 4.0% (+241 Elo) |
+| E6 issearch vs E5 search | 55.8 ± 4.9% (+40 Elo, 400 games) |
+| E6 issearch vs E5 search with 2× worlds (equal nodes and time per move) | 56.7 ± 4.0% (+47 Elo, 500 games) |
+| E6 issearch / E5 search vs E4 bayes (default, same 200 seeds) | 74.5 ± 5.4% / 76.5 ± 5.5% |
+| E6 issearch vs guardian | 99.5% (99 wins, 1 draw) |
 | NN `e5e4-imitation-v2-6x64` vs guardian / E4 bayes / E5 search | 91% / 41% / 12% |
 | NN v2 (belief input planes) vs NN v1 (same data, no belief planes) | 71.0 ± 6.0% (+156 Elo) |
 
 E5 leaves its king capturable on ~0–0.5% of moves (guardian ~4%). The
 re-tuned belief keeps the true position in P on 72% of E5's decisions against
 E4 (was 60%) and 81% in E5 self-play (was 77%), but that gain is not
-significant in strength (head-to-head with the old settings: 48.0 ± 5.6%). Most
-remaining king losses are given P, not belief failures, so search over the
-information set is the next lever. See
-[crates/fow-agents/README.md](crates/fow-agents/README.md) for every sweep
-(depth, worlds, prior, belief size) and the loss diagnosis, and
-[python/README.md](python/README.md) for the network experiments.
+significant in strength (head-to-head with the old settings: 48.0 ± 5.6%).
+
+E6 `issearch` adds search over the information set at the root. For E5's
+best moves it solves the subgame in which our next move may depend only on
+what we will actually observe (no strategy fusion at that move). That beats
+E5 head-to-head, also at equal compute, and is level with it against E4.
+A softer subgame opponent (`solver=cfr,soft=0.3`) beat E5 by +57 Elo but lost
+17 points against E4: it is an exploit of E5, not strength.
+
+The referee-side diagnosis also shows that the belief under-predicts king
+losses 2–3×. Choosing a riskier move than necessary explains only ~1/6 of
+them, so the opponent model is the next lever.
+
+See [crates/fow-agents/README.md](crates/fow-agents/README.md) for every
+sweep (depth, worlds, prior, belief size, E6 variants) and the loss
+diagnosis, and [python/README.md](python/README.md) for the network
+experiments.
 
 ## Layout
 
@@ -48,7 +64,7 @@ information set is the next lever. See
 | `crates/fow-belief` | Belief tracker: set of positions consistent with a player's observations |
 | `crates/fow-search` | Perfect-information alpha-beta with king-capture rules |
 | `crates/fow-engine` | `Agent` trait, heuristic engines E0–E3, observation memory, anti-cheat harness |
-| `crates/fow-agents` | E4 bayes, E5 search, search oracle, full engine registry |
+| `crates/fow-agents` | E4 bayes, E5 search, E6 issearch, search oracle, full engine registry |
 | `crates/fow-arena` | `fow-arena` CLI: matches, round robins, Elo, anti-cheat, watch a game |
 | `crates/fow-data` | NN feature encoder (v1; v2 = v1 + belief-marginal planes) and training-data generation |
 | `crates/fow-py` + `python/fogchess` | Python package (PyO3/maturin): referee, observations, envs, engines, PyTorch training |
