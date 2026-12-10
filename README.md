@@ -17,6 +17,7 @@ for training neural networks against it.
 
 See [DESIGN.md](DESIGN.md) for the rules, contracts, roadmap and lessons from
 prior work (the Obscuro paper and the obscuro-chess JS engine).
+[docs/STATUS.md](docs/STATUS.md) says where the work stands and what is next.
 
 ## Current strength (colour-balanced matches, 95% CIs)
 
@@ -36,6 +37,7 @@ prior work (the Obscuro paper and the obscuro-chess JS engine).
 | NN v2 (belief input planes) vs NN v1 (same data, no belief planes) | 71.0 ± 6.0% (+156 Elo) |
 | NN `ppo-e5e4-v2-6x64` (PPO from the v2 net, league of engines + own snapshots) vs guardian / E4 bayes / E5 search | 95% / 70.3 ± 6.0% / 61.0 ± 6.6% |
 | NN `ppo-e5e4-v2-6x64` vs its imitation init | 57.5 ± 6.4% (+53 Elo) |
+| NN transformer on raw observation tokens `seq-e5e4-imitation-arch2` (imitation, same games as v2) vs guardian / E4 bayes / NN v2 | 66% / 12.5% / 19% |
 
 E5 leaves its king capturable on ~0–0.5% of moves (guardian ~4%). The
 re-tuned belief keeps the true position in P on 72% of E5's decisions against

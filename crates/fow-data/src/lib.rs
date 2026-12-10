@@ -9,6 +9,11 @@
 //! * [`belief_planes`]: [`BeliefPlanes`] — the v2 provider: a
 //!   `fow_belief::Belief` on the player's own observations, its per-square
 //!   marginals, log-size and status.
+//! * [`tokens`]: [`Tokenizer`] — token format v1 for sequence models: one
+//!   player's raw observation stream as square-change tokens plus one step
+//!   token per ply (no engine-derived inputs), its exact inverse
+//!   [`Detokenizer`], and [`replay_game`] (both players' token streams and
+//!   the training labels of a game rebuilt from its move list).
 //! * [`datagen`]: multi-threaded, deterministic engine-vs-engine game
 //!   generation recording every decision of both players (features,
 //!   teacher policy over the legal actions, action, outcome, hidden-board
@@ -21,6 +26,7 @@
 pub mod belief_planes;
 pub mod datagen;
 pub mod features;
+pub mod tokens;
 
 pub use belief_planes::{BeliefPlanes, DEFAULT_BELIEF_STATES, NUM_BELIEF_PLANES};
 pub use datagen::{
@@ -31,4 +37,8 @@ pub use features::{
     num_planes_of, plane_names_of, ExtraPlanes, FeatureConfig, FeatureEncoder, FEATURES_VERSION,
     NUM_FEATURE_PLANES, NUM_V1_PLANES, NUM_V2_PLANES, PLANE_NAMES, SUPPORTED_VERSIONS,
     V1_PLANE_NAMES,
+};
+pub use tokens::{
+    replay_game, ReplayedGame, Detokenizer, Token, Tokenizer, NUM_CONTENTS, TOKEN_FIELDS,
+    TOKEN_FORMAT_VERSION,
 };

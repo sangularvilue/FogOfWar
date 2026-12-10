@@ -1,0 +1,52 @@
+{
+  "format": "fogchess-games",
+  "format_version": 1,
+  "source": {
+    "kind": "imitation",
+    "path": "runs/data/e5e4_v2",
+    "format_version": 1,
+    "args": {
+      "white_specs": [
+        "search:worlds=16,kcworlds=256,states=30000",
+        "search:worlds=16,kcworlds=256,states=30000",
+        "bayes:states=30000"
+      ],
+      "black_specs": [
+        "search:worlds=16,kcworlds=256,states=30000",
+        "search:worlds=16,kcworlds=256,states=30000",
+        "bayes:states=30000"
+      ],
+      "games": 6000,
+      "seed": 2026,
+      "max_plies": 300,
+      "opening_random_plies": 8,
+      "opening_random_prob": 0.5,
+      "temperature": 1.0,
+      "nodes": null,
+      "depth": null,
+      "shard_games": 200,
+      "features_version": 2,
+      "belief_states": 20000
+    }
+  },
+  "start": "startpos",
+  "max_plies": 300,
+  "specs": [
+    "search:worlds=16,kcworlds=256,states=30000",
+    "bayes:states=30000"
+  ],
+  "agent_names": [
+    "search(worlds=16,depth=3,temp=0,lambda=0,info=0,kcworlds=256,kcmix=true,scale=400,states=30000,replays=0,prior=fitted,mix=0,threads=1,ttmb=4)",
+    "bayes(worlds=256,value=1,kc=1,info=0.005,qs=true,scale=400,temp=0,mix=0,states=30000,replays=0,prior=fitted)"
+  ],
+  "teacher_policy": true,
+  "result_stored": false,
+  "games": 4200,
+  "decisions": 264234,
+  "results": {
+    "white_wins": 2200,
+    "black_wins": 1823,
+    "draws": 177
+  },
+  "bytes": 1840330
+}

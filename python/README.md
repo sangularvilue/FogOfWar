@@ -162,7 +162,9 @@ On a Mac, `installer/macos/install.sh` builds and installs it as an app
   `~/Library/Application Support/FogOfWarChess/models` on macOS,
   `~/.local/share/fogofwarchess/models` elsewhere), then the networks
   shipped in the checkout (`models/*/best.pt`: `e5e4-imitation-v2-6x64`,
-  the strongest, and `starter-imitation-6x64`; see *Round 2*) and its
+  the strongest, `starter-imitation-6x64` (see *Round 2*) and
+  `seq-e5e4-imitation-arch2`, the transformer on raw observation tokens
+  (`fogchess/seq/README.md`)) and its
   `runs/train/*/best.pt`, described from their `summary.json`. They are offered
   only if `torch` imports, and load lazily on `cuda`, else `mps`, else
   `cpu` (`FOGCHESS_DEVICE` overrides).
@@ -192,6 +194,15 @@ the game result and the hidden board. Code: `python/fogchess/nn/`
 (`model.py`, `data.py`, `gen_data.py`, `train.py`, `agent.py`,
 `evaluate.py`). PyTorch is optional: `import fogchess` and the data tools
 work without it.
+
+**Sequence models on the raw observation stream** (`python/fogchess/seq/`,
+the direction for new networks, `DESIGN.md` §9): a causal transformer
+whose only input is the player's own observations as change tokens
+(`fogchess.Tokenizer`), trained from compact move-list game files replayed
+in Rust. Token format, model, results against the ResNets below and how to
+train on a Mac: **[`python/fogchess/seq/README.md`](fogchess/seq/README.md)**.
+`fogchess.nn.evaluate`, `scripts/nn_head_to_head.py` and the GUI load both
+kinds of checkpoint.
 
 **Information isolation.** The network's *inputs* are
 `FeatureEncoder` planes computed from the player's own observation stream —

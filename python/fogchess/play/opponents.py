@@ -4,8 +4,9 @@ registry, and every trained network checkpoint it can find.
 * Engines come from :func:`fogchess.engine_info` / :func:`fogchess.engine_names`
   at run time — the list is never hard-coded, so engines added to the
   bindings' registry (``crates/fow-py/src/agents.rs``) appear automatically.
-* Networks (``fogchess.nn.NNAgent``) are offered only if PyTorch is
-  installed. Checkpoints are discovered in the models directory
+* Networks (``fogchess.nn.NNAgent`` for ResNets, ``fogchess.seq.SeqAgent``
+  for sequence models; ``fogchess.nn.agent.load_agent`` picks) are offered
+  only if PyTorch is installed. Checkpoints are discovered in the models directory
   (``*.pt`` and ``*/*.pt``) and, when running from a source checkout, in
   ``runs/train/*/best.pt``; ``summary.json`` next to a checkpoint (written
   by ``fogchess.nn.train``) provides the description.
@@ -196,6 +197,10 @@ def describe_checkpoint(path: Path) -> Tuple[str, Dict[str, Any]]:
         if mc.get("blocks") and mc.get("channels"):
             parts.append(f"{mc['blocks']}×{mc['channels']} ResNet")
             details["blocks"], details["channels"] = mc["blocks"], mc["channels"]
+        elif mc.get("model_type") == "seq-transformer":
+            parts.append(f"{mc.get('layers')}×{mc.get('d_model')} transformer on raw observation tokens")
+            details["model_type"] = mc["model_type"]
+            details["token_format_version"] = mc.get("token_format_version")
         p = _fmt_params(header.get("params") or summary.get("params"))
         if p:
             parts.append(p)
@@ -210,6 +215,9 @@ def describe_checkpoint(path: Path) -> Tuple[str, Dict[str, Any]]:
             # inputs include belief marginals.
             parts.append(f"features v{fv}")
             details["features_version"] = fv
+        elif isinstance(details.get("token_format_version"), int):
+            # Sequence model: SeqAgent tokenizes its own observations.
+            parts.append(f"token format v{details['token_format_version']}")
         final = summary.get("final") or {}
         if isinstance(final.get("policy_top1"), (int, float)):
             details["policy_top1"] = round(float(final["policy_top1"]), 3)
@@ -285,6 +293,13 @@ def pick_device(preferred: Optional[str] = None) -> str:
     if mps is not None and mps.is_available():
         return "mps"
     return "cpu"
+
+
+def _make_agent(pair: Any, **kw: Any) -> Any:
+    """``NNAgent`` or ``SeqAgent`` for a loaded ``(model, checkpoint)`` pair."""
+    from fogchess.nn.agent import load_agent
+
+    return load_agent(pair, **kw)
 
 
 def _warm_up(agent: Any) -> None:
@@ -401,12 +416,10 @@ class Catalog:
         if not 0.0 <= temperature <= 10.0:
             raise OpponentError("temperature must be between 0 and 10")
         try:
-            from fogchess.nn.agent import NNAgent
-
             device = pick_device()
             try:
                 pair = self._cache.get(entry.path, device)
-                _warm_up(NNAgent(pair, device=device))
+                _warm_up(_make_agent(pair, device=device))
             except Exception:
                 if device == "cpu":
                     raise
@@ -414,7 +427,7 @@ class Catalog:
                 log.exception("the network does not run on %s; using the CPU", device)
                 device = "cpu"
                 pair = self._cache.get(entry.path, device)
-            agent = NNAgent(pair, device=device, temperature=temperature, seed=seed, name=entry.name)
+            agent = _make_agent(pair, device=device, temperature=temperature, seed=seed, name=entry.name)
         except OpponentError:
             raise
         except Exception as e:
