@@ -12,7 +12,9 @@ future sequence model) and implements
   mover) and optionally ``"value_logits"`` ``(B, 3)`` (win/draw/loss; the
   value loss then is a soft-target cross-entropy) and ``"belief"``
   ``(B, 7, 8, 8)`` (auxiliary belief head);
-* ``rows(batch, idx)`` — a sub-batch (minibatches of the stored rollout).
+* ``rows(batch, idx)`` — a sub-batch (minibatches of the stored rollout);
+* optionally ``warmup_parameters()`` — what the value warm-up trains
+  (default: everything).
 
 The trainer stores ``batch_from`` outputs per step as numpy arrays and
 re-batches them for the update. Stateless models (all memory lives in the
@@ -97,6 +99,11 @@ class FogNetPolicy(nn.Module):
             else:
                 raise ValueError(f"env gives {planes.shape[1]} planes, network wants {self.net.config.in_planes}")
         return {"planes": torch.from_numpy(np.ascontiguousarray(planes)).to(device)}
+
+    def warmup_parameters(self):
+        """Parameters trained during the value warm-up: the value and belief
+        heads (the shared trunk, hence the policy, stays fixed)."""
+        return [p for n, p in self.net.named_parameters() if n.startswith(("value_", "belief_head"))]
 
     @staticmethod
     def rows(batch: Dict[str, torch.Tensor], idx: torch.Tensor) -> Dict[str, torch.Tensor]:

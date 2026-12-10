@@ -24,7 +24,9 @@ Algorithm (one iteration):
    ``VecEnv.belief_targets()``, the env's separate label channel — never an
    input). β anneals linearly from ``--kl-coef`` to ``--kl-coef-final``
    over the run. BatchNorm stays frozen (eval statistics). The first
-   ``--value-warmup`` iterations train only the value and belief heads.
+   ``--value-warmup`` iterations train only the value and belief heads
+   (trunk and policy fixed) so the critic adapts to the learner's games
+   before the policy moves.
 4. **League**: every ``--snapshot-every`` iterations the learner is frozen
    into a snapshot (``external:snapN``); opponents are drawn per game from
    registry engines + active snapshots with PFSP weights
@@ -129,19 +131,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rollout", type=int, default=32, help="learner steps per env per iteration")
     p.add_argument("--epochs", type=int, default=2)
     p.add_argument("--minibatch", type=int, default=512)
-    p.add_argument("--lr", type=float, default=5e-5)
+    p.add_argument("--lr", type=float, default=3e-5)
     p.add_argument("--lr-final-frac", type=float, default=0.3, help="linear LR decay to this fraction")
     p.add_argument("--gamma", type=float, default=1.0)
     p.add_argument("--gae-lambda", type=float, default=0.95)
     p.add_argument("--clip", type=float, default=0.2)
-    p.add_argument("--vf-coef", type=float, default=1.0)
+    p.add_argument("--vf-coef", type=float, default=0.5)
     p.add_argument("--ent-coef", type=float, default=0.003)
     p.add_argument("--kl-coef", type=float, default=0.1, help="initial β of KL(π ‖ π_init)")
     p.add_argument("--kl-coef-final", type=float, default=0.02, help="β at the end of the run (linear)")
     p.add_argument("--belief-coef", type=float, default=0.25)
     p.add_argument("--target-kl", type=float, default=0.03, help="stop the epoch loop when approx KL(old‖new) exceeds this")
     p.add_argument("--grad-clip", type=float, default=1.0)
-    p.add_argument("--value-warmup", type=int, default=2, help="first iterations: value + belief heads only")
+    p.add_argument("--value-warmup", type=int, default=5, help="first iterations: value + belief heads only")
+    p.add_argument("--warmup-lr", type=float, default=2e-4, help="learning rate of the value warm-up")
     p.add_argument("--engines", nargs="*", default=["bayes:states=30000@3", "guardian@1"],
                    help="engine opponents with base weights (spec@weight)")
     p.add_argument("--league-init", action="store_true", help="the init network is a pinned league snapshot")
@@ -176,6 +179,9 @@ class Trainer:
         self.policy.train()
         self.features = self.policy.features
         self.opt = torch.optim.Adam(self.policy.parameters(), lr=args.lr, eps=1e-5)
+        warm = getattr(self.policy, "warmup_parameters", None)
+        keep = {id(p) for p in (warm() if warm else self.policy.parameters())}
+        self.frozen_in_warmup = [p for p in self.policy.parameters() if id(p) not in keep]
         self.league = League(
             parse_weighted(args.engines),
             snapshot_share=args.snapshot_share,
@@ -326,10 +332,10 @@ class Trainer:
         adv = (adv - adv.mean()) / (adv.std() + 1e-8)
         frac = self.progress()
         beta = a.kl_coef + (a.kl_coef_final - a.kl_coef) * frac
-        lr = a.lr * (1.0 - (1.0 - a.lr_final_frac) * frac)
+        warm = self.iteration < a.value_warmup
+        lr = a.warmup_lr if warm else a.lr * (1.0 - (1.0 - a.lr_final_frac) * frac)
         for g in self.opt.param_groups:
             g["lr"] = lr
-        warm = self.iteration < a.value_warmup
         sums: Dict[str, float] = {}
         count = 0
         stopped = False
@@ -338,14 +344,14 @@ class Trainer:
             perm = self.rng.permutation(n)
             for s in range(0, n, a.minibatch):
                 idx = perm[s : s + a.minibatch]
-                planes = torch.from_numpy(flat["planes"][idx]).to(dev)
+                batch = self.policy.batch_from({"planes": flat["planes"][idx]}, dev)
                 mask = torch.from_numpy(flat["mask"][idx]).to(dev)
                 act_t = torch.from_numpy(flat["action"][idx]).to(dev)
                 old = torch.from_numpy(flat["logp"][idx]).to(dev)
                 ref = torch.from_numpy(flat["ref_logp"][idx]).to(dev)
                 adv_t = torch.from_numpy(adv[idx]).to(dev)
                 ret = torch.from_numpy(flat["ret"][idx]).to(dev)
-                out = self.policy.policy_value({"planes": planes})
+                out = self.policy.policy_value(batch)
                 logp_all = masked_log_softmax(out["logits"], mask)
                 logp = logp_all.gather(1, act_t[:, None])[:, 0]
                 ratio = torch.exp(logp - old)
@@ -369,6 +375,9 @@ class Trainer:
                     loss = pg + a.vf_coef * vloss - a.ent_coef * ent + beta * kl_ref + a.belief_coef * bel
                 self.opt.zero_grad(set_to_none=True)
                 loss.backward()
+                if warm:
+                    for p in self.frozen_in_warmup:
+                        p.grad = None  # Adam skips them: the policy stays put
                 gn = torch.nn.utils.clip_grad_norm_(self.policy.parameters(), a.grad_clip)
                 self.opt.step()
                 with torch.no_grad():
