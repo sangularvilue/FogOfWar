@@ -159,8 +159,10 @@ On a Mac, `installer/macos/install.sh` builds and installs it as an app
   and node/depth/time limits); networks are the `*.pt` files in the models
   folder (`--models`, else `$FOGCHESS_MODELS`, else
   `~/Library/Application Support/FogOfWarChess/models` on macOS,
-  `~/.local/share/fogofwarchess/models` elsewhere) and `runs/train/*/best.pt`
-  of the checkout, described from their `summary.json`. They are offered
+  `~/.local/share/fogofwarchess/models` elsewhere), then the networks
+  shipped in the checkout (`models/*/best.pt`: `e5e4-imitation-v2-6x64`,
+  the strongest, and `starter-imitation-6x64`; see *Round 2*) and its
+  `runs/train/*/best.pt`, described from their `summary.json`. They are offered
   only if `torch` imports, and load lazily on `cuda`, else `mps`, else
   `cpu` (`FOGCHESS_DEVICE` overrides).
 * Architecture: `fogchess/play/server.py` is a standard-library
@@ -339,6 +341,77 @@ located. Arena (200 colour-balanced games each):
 i.e. after 12 CPU minutes the net plays at about greedy level (between its
 two teachers); NN move time ≈ 2 ms on CPU (batch 1).
 
+### Round 2: E5/E4 teachers, v1 vs v2 features
+
+`scripts/v2_experiment.sh` (4-core CPU shared with another job; at most 3
+cores used). Results in `runs/v2exp/`, `runs/eval/v2exp_*.json`.
+
+**Data** (`runs/data/e5e4_v2`): each colour's teacher drawn from
+[E5, E5, E4] with E5 = `search:worlds=16,kcworlds=256,states=30000`, E4 =
+`bayes:states=30000`; opening randomisation (8 plies, p = 0.5), teacher
+policy sampled (T = 1), v2 planes (cap 20 000). Stopped by the time budget
+after 21 of 30 shards: **4,200 games, 264,234 decisions** (64 % E5, 36 %
+E4), mean 63 plies, W/B/D 2200/1823/177; 55.6 MB on disk (210 B/record).
+Throughput **~86 decisions/s on 3 threads** (63–133/s per shard depending
+on the load of the shared machine; ≈ 125/s uncontended): ~51 min of
+generation, vs ~200k decisions/s for the heuristic teachers — the E5
+search (~16–27 ms/move) dominates; the v2 feature belief adds ~17 %
+(1–2 ms/ply). Inside the data, E5 scored 60.7 ± 2.2 % against E4 (1,919
+mixed games). Both teachers beat guardian 200–0 (E5) and 199½–½ (E4)
+(200 colour-balanced games each).
+
+**Training**: two 6×64 networks (1.02M / 1.03M parameters) with identical
+arguments — batch 256, AdamW lr 2e-3 with cosine decay, 5000 steps
+(5.1 epochs), warm-up 200, `--value-blend 0.3`, `--belief-weight 0.5`,
+seed 0 (same split and data order) — `--features 1` and `--features 2`,
+run concurrently with one CPU thread each: **~455 samples/s each**, 47 min
+per run (v2's 9 extra planes cost nothing measurable; the planes are
+precomputed). Best checkpoints (lowest validation loss): v1 step 3750, v2
+step 4375.
+
+Validation (13,459 records of 210 held-out games):
+
+| | v1 | v2 | reference |
+|---|---|---|---|
+| top-1 agreement with the teacher | 0.534 | **0.565** | |
+| agreement with the move played | 0.454 | **0.483** | |
+| policy KL to the teacher | 1.58 | **1.44** | teacher entropy 0.12 |
+| value accuracy (game result) | 0.694 | 0.701 | |
+| belief accuracy, hidden squares | 0.869 | **0.910** | predict empty 0.661; arg-max of the v2 input planes 0.888 |
+| hidden enemy pieces located | 0.730 | **0.828** | input planes 0.783 |
+| belief cross-entropy, hidden squares | 0.381 | **0.257** | input planes 0.323 |
+
+Arena: 200 colour-balanced games per cell, arg-max play (T = 0), seed 1;
+score ± 95 % CI (W/D/L); time per move on the loaded machine:
+
+| network | vs random | vs guardian | vs bayes (E4) | vs search (E5) | ms/move |
+|---|---|---|---|---|---|
+| starter (`models/starter-imitation-6x64`: v1, guardian + greedy, 152k decisions) | 1.000 (200/0/0) | 0.407 ± 0.064 (70/23/107) | 0.000 (0/0/200) | 0.000 (0/0/200) | 4 |
+| E5/E4 imitation, v1 | 0.998 ± 0.005 (199/1/0) | 0.770 ± 0.058 (152/4/44) | 0.135 ± 0.045 (23/8/169) | 0.055 ± 0.030 (9/4/187) | 2–3 |
+| E5/E4 imitation, v2 (`models/e5e4-imitation-v2-6x64`) | **1.000** (200/0/0) | **0.912 ± 0.038** (181/3/16) | **0.412 ± 0.059** (58/49/93) | **0.120 ± 0.041** (16/16/168) | 3–17 |
+| teacher E5 `search:worlds=16,kcworlds=256,states=30000` | | 1.000 (200/0/0) | | | 20 |
+| teacher E4 `bayes:states=30000` | | 0.998 ± 0.005 (199/1/0) | | | 1 |
+
+Head-to-head (`scripts/nn_head_to_head.py`, 200 games, 2 random opening
+moves per side): **v2 scores 0.710 ± 0.060 against v1** (133/18/49,
++156 Elo).
+
+* **The belief input helps, clearly**: same data, architecture and budget,
+  and v2 is better on every policy and belief metric, +0.14 vs guardian,
+  +0.28 vs bayes, +0.07 vs search and 71 % head-to-head. Its belief head
+  even improves on the marginals it is given (0.910 vs 0.888 accuracy) by
+  combining them with the board. The value head is about equal. The cost is
+  play time: the feature belief is tracked during play (1–2 ms per ply on an
+  idle core, more in long, uncertain games).
+* **Imitating E5/E4 beats guardian**: 0.91 (v2) / 0.77 (v1) vs 0.41 for the
+  starter, which imitated guardian (and greedy) itself. It is still far
+  below its teachers (they score ~100 % vs guardian; the net 0.41 vs bayes
+  and 0.12 vs search): one forward pass does not replace E5's search.
+* Over-fitting: the held-out value loss is lowest at steps 1250–1875 and
+  then rises slightly (0.61 → 0.65; train 0.50 at the end: 4,200 games are
+  few for a per-game target), while the policy keeps improving to the
+  end. More games, or a larger `--value-blend`, before a bigger network.
+
 ### Data format
 
 A data directory holds `meta.json` and `shard_00000.npz`, … (`np.savez_compressed`,
@@ -367,9 +440,10 @@ king, 3 fifty-move, 4 repetition, 5 no legal moves, 6 max plies),
 `feature_id`, `specs`, `agent_names` (full configs), the generation
 arguments, per-shard counts / sizes / timing and a summary.
 
-Size: ~2.3 KB per record in memory (2048 B planes + 64 B label + CSR
-≈ 6 B per legal action), **~163 B per record on disk** (the planes are
-sparse and compress well). `fogchess.nn.data.load_data(dirs)` loads one or
+Size per record in memory: ~2.3 KB with v1 (2048 B planes + 64 B label +
+CSR ≈ 6 B per legal action), ~2.9 KB with v2 (2624 B planes); on disk
+**~163 B (v1) / ~210 B (v2)** per record (the planes are sparse and
+compress well). `fogchess.nn.data.load_data(dirs)` loads one or
 more directories into memory (re-numbering games, merging spec lists);
 `load_data(dirs, features_version=1)` on v2 data keeps the first 32
 planes. `collate(data, idx, value_blend=0)` builds a batch with dense

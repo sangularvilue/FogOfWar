@@ -132,6 +132,14 @@ marginals, but regenerate data / retrain after major belief changes for an
 exact match. The belief cap is part of the feature definition; `NNAgent`
 uses the cap recorded in the checkpoint (`belief_states=` overrides it).
 
+Effect (`python/README.md`, *Round 2*): on one E5/E4 dataset (264k
+decisions), two identical 6×64 networks trained with the same budget —
+v2 vs v1: teacher top-1 0.565 vs 0.534, hidden-square belief accuracy
+0.910 vs 0.869 (the arg-max of the input planes alone: 0.888), score vs
+guardian 0.91 vs 0.77, vs bayes 0.41 vs 0.14, head-to-head 71 % for v2.
+In those games 52 % of the decisions had an exact belief, 41 % a sampled
+one (cap hit), 7 % approximate.
+
 ## Versioning and the extension hook
 
 `FEATURES_VERSION = 2` (the latest; the default of `FeatureEncoder::new`
