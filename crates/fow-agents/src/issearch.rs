@@ -180,7 +180,7 @@ engine_config! {
         replays: u32 = 0, "belief replays per game after the (sampled) belief lost every state";
         parents: usize = 50000, "belief max_parents (0 = states)";
         lookback: usize = 1, "belief lookback snapshots (0 = off)";
-        prior: PriorChoice = PriorChoice::Fitted, "opponent model in the belief: uniform|softmax|fitted|refit|rich|adapt";
+        prior: PriorChoice = PriorChoice::Adapt, "opponent model in the belief: uniform|softmax|fitted|refit|rich|adapt (fitted: the default until opponent model v2)";
         mix: f32 = 0.0, "uniform mixing weight";
         threads: usize = 1, "worker threads for the world searches and subgame tables (results identical for any value)";
         ttmb: usize = 4, "transposition table MiB per worker";

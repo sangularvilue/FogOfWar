@@ -38,6 +38,11 @@ prior work (the Obscuro paper and the obscuro-chess JS engine).
 | NN `ppo-e5e4-v2-6x64` vs its imitation init | 57.5 ± 6.4% (+53 Elo) |
 | E5 search with the new opponent model (`prior=adapt`, now the default) vs the old E5 / E4 / E6 / NN `ppo-e5e4-v2-6x64` | 64.0 ± 5.9% (+100 Elo) / 87.0 ± 4.3% / 60.0 ± 6.0% / 58.5 ± 5.8% (old E5 on the same seeds: — / 78.5 / 46.2 / 38.5%) |
 | E4 bayes with `prior=adapt` (now the default) vs the old E4 / E5 / E6 / NN `ppo-e5e4-v2-6x64` | 56.0 ± 4.9% (+42 Elo) / 44.8 ± 5.6% / 41.5 ± 6.3% / 66.5 ± 4.0% (old E4 on the same seeds: — / 21.5 / 22.8 / 24.0%) |
+| E6 issearch with `prior=adapt` (now the default) vs the old E6 / E4 / E5 / NN `ppo-e5e4-v2-6x64` | 63.2 ± 6.2% (+94 Elo) / 88.0 ± 4.1% / 64.8 ± 5.9% / 64.2 ± 6.4% (old E6 on the same seeds: — / 77.2 / 53.8 / 32.5%) |
+
+Every row above the last three was measured with the earlier default
+opponent model, `prior=fitted`. Each of the last three is 200 games per
+match on fresh seeds.
 
 E5 leaves its king capturable on ~0–0.5% of moves (guardian ~4%). The
 re-tuned belief keeps the true position in P on 72% of E5's decisions against
@@ -60,11 +65,11 @@ human games, with richer features. It is now a mixture whose weights
 the belief updates from our own observations (`prior=adapt`, see
 [the fow-agents README](crates/fow-agents/README.md#opponent-model-v2-examplesprior_labrs-refit-rich-features-online-mixture)).
 - The true position stays in P on 99% of decisions instead of 82%.
-- In E5 self-play, E5 leaves its king capturable about half as often
-  (12 vs 22 events in 40 diagnosis games).
-- E4 and E5 with it are significantly stronger against each of the old
-  E4, E5, E6 and the PPO network.
-- The network's edge over E4 and E5 mostly came from exploiting their old
+- Against the old E5, E5 and E6 leave their king capturable about half
+  as often (12 vs 22 and 11 vs 23 events in 40 diagnosis games each).
+- E4, E5 and E6 with it are each significantly stronger against each of
+  the old E4, E5, E6 and the PPO network. It is now their default.
+- The network's edge over the engines mostly came from exploiting their old
   opponent model.
 
 See [crates/fow-agents/README.md](crates/fow-agents/README.md) for every
