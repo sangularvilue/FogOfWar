@@ -417,6 +417,172 @@ uniform 53.0%, hand-set 69.8%, fitted 73.2% → `prior=fitted` is the default
 of E4 and E5. The fit is weakest on `search` movers (2.61 vs 2.28 for
 hand+T/ε): refit on stronger-engine games as the population changes.
 
+## Opponent model v2 (`examples/prior_lab.rs`): refit, rich features, online mixture
+
+The E6 diagnosis (above) found that the belief under-predicts our king
+becoming capturable about 3× (E5 vs E5: 6.8 expected vs 22 actual). The
+`fitted` prior was fitted on 528 games of mostly guardian and greedy, so it
+expects captures far more than E4/E5/E6 or the network play them. This
+section refits the model on today's opponents, gives it richer features, and
+lets the belief learn during the game which model fits the opponent.
+
+**Data** (training only; the referee's true positions are used offline,
+never by an agent):
+- 580 engine games played with `fow-arena` and the old default prior
+  (seeds 9001–9005): E5–E5 120, E5–E4 120, E6–E5 80, E4–E4 80, E6–E4 60.
+  Plus the PPO network `ppo-e5e4-v2-6x64` (temperature 0) against E5 and
+  E4, 60 games each (seeds 9101, 9102);
+- 3 154 chess.com Fog of War games (`runs/human/chesscom_fow.jsonl`, see
+  docs/HUMAN_GAMES.md). They stay in `runs/`; only aggregate coefficients
+  are committed.
+
+That gives 226 379 decisions (148 078 human and 33 380 engine training
+decisions). Every 5th game is held out. The fit is the conditional logit of
+`fit_prior` (L-BFGS, L2 1e-3, a fitted uniform floor ε). In `mix`, humans
+and engines get equal total weight.
+
+**Models** (new `prior=` values of E4/E5/E6; `fitted` is unchanged):
+- `refit`: the 11 features of `fitted`, refit on the new data (`mix`).
+- `rich`: fow-belief's `RichPrior`, 33 features (`mix`). These are the 11
+  features plus:
+  - king-directed play: check, attacks on the king zone and their change,
+    approach;
+  - visibility of the destination and origin to the observer;
+  - the largest newly attacked piece, free captures, trades;
+  - piece kind, pawn pushes and rank, retreats;
+  - whether the move leaves the mover's own king capturable;
+  - check, zone and approach on squares the observer cannot see.
+- `adapt` is a mixture of 7 rich models (`MixturePrior`) with online
+  weights: pooled (`mix`), engines only, and one per mover family (E5, E6,
+  E4, network, humans). The prior weights are 0.3 / 0.2 / 0.1 each.
+  - After every opponent ply, the belief multiplies each component's weight
+    by the probability that component gave to what we observed. That
+    probability is Σ over parents of weight × Σ over the parent's moves
+    consistent with the observation of π_k(m), and the tracker computes it
+    anyway.
+  - The weights are then renormalised and floored at 0.01.
+  - This is Bayes' rule over "which model is the opponent", with the state
+    distribution shared between components. It uses nothing but our own
+    observations.
+  - The weights are part of the belief's checkpoints and snapshots, so
+    retraction and resampling replay them exactly.
+  - Results do not depend on the thread count (tested).
+
+**Held-out move log-loss** (nats/decision, 95% CI clustered by game; 44 921
+held-out decisions):
+
+| mover | decisions | uniform | fitted | refit | rich (`mix`) | rich, engines only | own-family fit |
+|---|---|---|---|---|---|---|---|
+| E5 search | 3 539 | 3.301 | 2.876 ± 0.078 | 2.444 ± 0.047 | 2.325 ± 0.052 | 2.253 ± 0.058 | 2.245 ± 0.058 |
+| E6 issearch | 1 027 | 3.337 | 2.905 ± 0.112 | 2.489 ± 0.071 | 2.381 ± 0.087 | 2.310 ± 0.090 | 2.292 ± 0.096 |
+| E4 bayes | 2 933 | 3.168 | 2.896 ± 0.086 | 2.487 ± 0.063 | 2.409 ± 0.077 | 2.373 ± 0.080 | 2.345 ± 0.072 |
+| network | 777 | 3.469 | 2.952 ± 0.158 | 2.435 ± 0.052 | 2.259 ± 0.068 | 2.169 ± 0.075 | 2.058 ± 0.087 |
+| all engines | 8 276 | 3.274 | 2.894 ± 0.055 | 2.464 ± 0.034 | 2.355 ± 0.041 | 2.295 ± 0.044 | |
+| humans | 36 645 | 3.381 | 3.193 ± 0.036 | 2.802 ± 0.019 | 2.697 ± 0.021 | 2.889 ± 0.025 | 2.669 ± 0.019 |
+
+The refit alone is worth 0.43 nats per engine decision over `fitted`, and
+the rich features another 0.11. The engine-only fit is better on engines
+and much worse on humans. The specialists are best on their own family,
+most of all on the network, which is the case for a mixture. The largest
+fitted weights:
+- `king_capture` 4.5, `pst_delta` 3.0, `self_kc` −1.8 (a move that
+  leaves the own king capturable);
+- `capture_value` 1.1 (was 3.8 in `fitted`);
+- `hanging` −1.1, `free_capture` +1.3;
+- the three hidden-attack terms +0.27 / −0.10 / +0.26.
+
+**Belief calibration on held-out games** (`prior_lab calib`): 150 fresh
+games with the old engines, never used in fitting. They are E5–E5 40,
+E5–E4 40, network–E5 40 and E6–E5 30 (seeds 9301–9304). Both players are
+tracked with E5's belief settings and fed identical observation streams.
+That gives 10 044 decisions per prior and 149 events of "our move leaves
+our king capturable".
+
+| prior | truth in P | mean ln w(true) | Δ ln w(true) vs fitted (paired) | Σ P_kc(chosen) vs 149 | Brier / log score ×1000 of P_kc(chosen) | P(king attacked) vs 362 | Σ P_kc(all legal moves) vs 10 900 | ms / update |
+|---|---|---|---|---|---|---|---|---|
+| fitted | 81.5% | −5.00 | 0 | 54.2 | 10.88 / 46.5 | 304.5 | 9 303 | 12.0 |
+| refit | 94.7% | −4.45 | +0.94 ± 0.07 | 59.5 | 10.01 / 37.0 | 302.9 | 9 338 | 11.4 |
+| rich | 97.3% | −4.33 | +1.13 ± 0.08 | 72.7 | 9.52 / 32.7 | 324.9 | 9 694 | 15.2 |
+| rich, engines only | 99.4% | −3.82 | +1.71 ± 0.10 | 84.1 | 9.29 / 31.7 | 343.7 | 9 983 | 15.4 |
+| **adapt** | **99.3%** | −4.02 | +1.51 ± 0.09 | 77.5 | 9.33 / **31.3** | 332.3 | 9 837 | 30.8 |
+
+Readings:
+- **The belief is nearly calibrated where the agent's choice cannot bias
+  it.** Two checks do not depend on the move chosen: the probability that
+  our king is already attacked, and Σ P_kc over all legal moves. With
+  `fitted` they are 16% and 15% too low; with `adapt` 8% and 10%.
+- **The chosen move is the problem.** Its P_kc is still 1.9× too low (77.5
+  vs 149). That is mostly selection: the search picks the moves that look
+  safest in P, and their error is one-sided ("winner's curse"). Better
+  priors close only part of that gap.
+- **The truth almost never drops out of P any more.** It is in P for 99.3%
+  of decisions, against 81.5% with `fitted`.
+- **The network is still the outlier.** Modelling it, the beliefs give
+  4.7 expected events (adapt) against 27 actual. It hides attacks better
+  than any model here predicts.
+- **The mixture moves towards the right component.**
+  - Modelling E4, the E4 component goes 0.10 → 0.28 by the end of the game.
+  - Modelling the network, its component goes 0.10 → 0.22.
+  - Modelling E5/E6, the weight moves to pooled, engines, E5 and E6.
+- **Cost.** Mixing 7 components roughly doubles the opponent-ply update
+  time.
+
+**diagnose** (`examples/diagnose.rs --opponent search --games 40 --seed 7`,
+referee-side; the "before" run reproduces the E6-section numbers exactly):
+
+| E5 with | score vs E5 | decisions | truth in P | mean ln w(true) | king left capturable | belief lost / avoidable / unavoidable | Σ P_kc(chosen): agent / exact over P / equal weights | belief per decision |
+|---|---|---|---|---|---|---|---|---|
+| `prior=fitted` (old default) | 43.8% | 1 355 | 81.8% | −4.50 | 22 = 1.62% | 3 / 9 / 10 | 6.8 / 6.8 / 9.6 | 23.0 ms |
+| `prior=adapt` | 71.2% | 1 553 | 100.0% | −3.63 | 12 = 0.77% | 0 / 7 / 5 | 5.7 / 7.8 / 8.3 | 51.8 ms |
+
+The calibration ratio (actual / exact expected) goes from 3.2× to 1.5×. The
+king is left capturable half as often, and the belief never lost the true
+state in these 40 games.
+
+**Screening** (search only; seeds 1001–1004; used to pick the candidate,
+not counted):
+
+| match | coefficients | games | score | Elo |
+|---|---|---|---|---|
+| E5 `prior=rich` vs E5 | fit 2 (30 features) | 200 | 66.2 ± 5.7% | +117 [+75, +163] |
+| E5 `prior=adapt` vs E5 | fit 3 (30 features) | 200 | 68.8 ± 6.0% | +137 [+91, +188] |
+| E5 `prior=adapt` vs E4 | fit 3 | 200 | 86.0 ± 4.1% | +315 [+262, +383] |
+| network vs E5 (old) / `prior=adapt` / `prior=rich` | final | 200 each | network scores 61.0 ± 6.6% / 42.5 ± 5.6% / 44.8 ± 6.1% | |
+
+Based on this, `adapt` was chosen for all three engines before any
+confirmation game. It was the best or equal everywhere and has the best
+held-out log score.
+
+**Confirmation (in progress; interim status, 2026-12-10 14:35 UTC).** The
+decision rule was fixed before any confirmation game:
+- 200 colour-balanced games per match on fresh seeds 7001–7007.
+- The opponents are the old defaults (`prior=fitted`) E4, E5 and E6, plus
+  the network at temperature 0.
+- For each opponent o, d_o is the new engine's score minus the old engine's
+  score on the same seeds. In the head-to-head, d_o is the score minus 50%.
+- A default changes only if the mean of the four d_o is significantly above
+  0, and no single d_o is significantly below 0 (95%).
+
+Measured so far, as the tested engine's score ± 95% CI:
+
+| match (seed) | old default | `prior=adapt` | d |
+|---|---|---|---|
+| E5 vs E4 (7001) | 78.5 ± 5.8% | 87.0 ± 4.3% (+330 Elo) | +8.5 ± 7.2 |
+| E5 vs E6 (7003) | 46.2 ± 6.9% | 60.0 ± 6.0% (+70 Elo) | +13.7 ± 9.1 |
+| E5 vs network (7004) | 38.5 ± 6.5% | running | |
+| E5 `adapt` vs E5 (7006) | | not started | |
+| E6 vs E4 (7002), reference | 77.2 ± 5.4% | | |
+| E4 vs network (7004), reference | 24.0 ± 5.4% | | |
+
+Still running or left:
+- Running: E5 `adapt` vs the network, and the E6-vs-network reference.
+- Not started:
+  - the E5 head-to-head;
+  - all E4 and E6 `prior=adapt` matches;
+  - the anticheat runs for `prior=adapt`;
+  - the decision.
+- Every default is still `prior=fitted`.
+
 ## Measured strength
 
 All runs: `fow-arena match` (colour-swapped pairs with the same seed, 95% CI
