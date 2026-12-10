@@ -17,13 +17,15 @@
 //!    as an observation-grouped subgame on `gworlds` posterior worlds
 //!    ([`crate::isgame`]): the opponent replies knowing the world, we pick
 //!    one follow-up per observation we would actually receive. This removes
-//!    PIMC's strategy fusion at our next move. `solver=cfr` (default): the
-//!    subgame is solved by CFR+ with the opponent playing
-//!    `(1 − soft)·σ + soft·π_prior` (σ its CFR strategy, π_prior the
-//!    belief's opponent move model, `soft` = 0.3; a pure best responder,
-//!    `soft=0`, measured as too pessimistic); `solver=fixed`: the opponent
-//!    plays its PIMC reply in every world and we best-respond per
-//!    observation. With `gmode=gap` the move's safe value is the PIMC value
+//!    PIMC's strategy fusion at our next move. `solver=fixed` (default):
+//!    the opponent plays its PIMC reply in every world and we best-respond
+//!    per observation; `solver=cfr`: the subgame is solved by CFR+ with the
+//!    opponent playing `(1 − soft)·σ + soft·π_prior` (σ its CFR strategy,
+//!    π_prior the belief's opponent move model). Measured (README): a pure
+//!    best responder (`soft=0`) is too pessimistic; `soft=0.3` beats E5
+//!    clearly but loses much more to E4 than E5 does; `fixed` gains
+//!    against E5 and holds E5's result against E4. With `gmode=gap` the
+//!    move's safe value is the PIMC value
 //!    minus the subgame's fusion gap (`pimc_on_table − subgame value`,
 //!    measured on the same leaves); with `gmode=replace` it is the subgame
 //!    value itself.
@@ -162,11 +164,11 @@ engine_config! {
         gworlds: usize = 32, "worlds of the observation-grouped subgames (0 = no subgames: PIMC only)";
         cands: usize = 4, "root moves (best PIMC scores first) solved as subgames";
         maxcands: usize = 8, "... continuing up to this many while an unsolved move's PIMC score beats the best subgame score";
-        solver: Solver = Solver::Cfr, "subgame solution: cfr (CFR+; the opponent knows the world) | fixed (the opponent plays its PIMC reply in every world, we best-respond per observation)";
+        solver: Solver = Solver::Fixed, "subgame solution: fixed (the opponent plays its PIMC reply in every world, we best-respond per observation) | cfr (CFR+; the opponent knows the world)";
         iters: usize = 128, "CFR+ iterations per subgame (solver=cfr)";
         gval: GVal = GVal::Mid, "CFR value (solver=cfr): lower (opponent best response) | mid | upper (our best response)";
         gmode: GMode = GMode::Gap, "gap: PIMC value minus the subgame's fusion gap | replace: subgame value";
-        soft: f32 = 0.3, "solver=cfr: weight of the belief's opponent move model in the subgame opponent's play (0 = best responder)";
+        soft: f32 = 0.0, "solver=cfr: weight of the belief's opponent move model in the subgame opponent's play (0 = best responder; 0.3 beats E5 but loses to E4)";
         gmargin: i32 = 150, "subgame leaves: follow-ups more than this many cp below the best get fail-soft upper bounds instead of exact values (0 = all exact)";
         gext: bool = false, "subgame leaves: danger extensions as in the PIMC search (false: follow-up + quiescence only)";
         kcworlds: usize = 65536, "states for P(king capturable): all of P if |P| <= kcworlds, else a weighted sample";
