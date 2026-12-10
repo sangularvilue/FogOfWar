@@ -15,7 +15,7 @@
 #      NumPy, pywebview (native window) and PyTorch (neural networks; skip
 #      with --no-nn);
 #   4. builds the engine with `maturin build --release` and installs the wheel;
-#   5. copies the trained networks (runs/train/*/best.pt) to .../models;
+#   5. copies the trained networks (models/*/best.pt, runs/train/*/best.pt) to .../models;
 #   6. creates ~/Applications/Fog of War Chess.app, a tiny bundle whose
 #      executable is a shell script that starts the venv's Python.
 #

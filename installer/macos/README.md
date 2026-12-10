@@ -32,7 +32,7 @@ What it needs and does:
 | Python ≥ 3.9 | Checks these in order: Homebrew (`/opt/homebrew`, `/usr/local`), python.org, `python3` on your PATH, and Apple's `/usr/bin/python3` (3.9). On Apple silicon, a Python built for Intel (Rosetta) is skipped. Use `--python PATH` to choose one yourself. Python 3.10 or newer is better, because recent PyTorch versions need it. |
 | venv | `~/Library/Application Support/FogOfWarChess/venv`, with maturin, NumPy, pywebview (the native window) and PyTorch. |
 | build | `maturin build --release`, then `pip install` of the wheel into the venv. |
-| networks | Copies `runs/train/*/best.pt` (plus `summary.json`/`model.json`) to `~/Library/Application Support/FogOfWarChess/models/<run>/`. |
+| networks | Copies the shipped networks `models/*/best.pt` and any `runs/train/*/best.pt` (plus `summary.json`/`model.json`) to `~/Library/Application Support/FogOfWarChess/models/<run>/`. |
 | app | `~/Applications/Fog of War Chess.app` holds an `Info.plist`, a launcher script and an icon. The icon is drawn by `make_icon.py`, scaled with `sips` and packed with `iconutil`. If any of that fails, the installer goes on without an icon. |
 
 Options: `--yes`, `--no-nn`, `--prefix DIR` (instead of

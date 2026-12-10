@@ -8,7 +8,7 @@
 # 2. creates a venv in ~/.local/share/fogofwarchess/venv with maturin, NumPy
 #    and PyTorch (CPU build unless an NVIDIA GPU is present; skip: --no-nn);
 # 3. builds the engine with maturin and installs the wheel;
-# 4. copies runs/train/*/best.pt to ~/.local/share/fogofwarchess/models;
+# 4. copies models/*/best.pt and runs/train/*/best.pt to ~/.local/share/fogofwarchess/models;
 # 5. writes ~/.local/bin/fogchess-play and a desktop menu entry.
 # The GUI opens in your web browser (--webview tries a native window, which
 # also needs GTK or Qt Python bindings). Safe to run again.
