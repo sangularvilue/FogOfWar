@@ -4,8 +4,13 @@
 //! ```text
 //! cargo run --release -p fow-belief --example belief_eval -- \
 //!     --games N --seed S [--mover random|greedy] [--max-states M]
-//!     [--max-plies P] [--prior softmax|uniform]
+//!     [--max-plies P] [--prior softmax|uniform] [--max-parents N]
+//!     [--lookback N] [--replays N]
 //! ```
+//!
+//! `--max-parents`, `--lookback`, `--replays` set the corresponding
+//! [`BeliefConfig`] fields (`--replays N`: N total, at most 2 per event;
+//! default: the `BeliefConfig` defaults).
 //!
 //! Plays games through the referee with simple movers for both sides (the
 //! movers only use their own observation), keeps a `Belief` for both
@@ -68,7 +73,10 @@ struct Sample {
 struct Totals {
     replay_recoveries: u64,
     failed_replays: u64,
+    rejuvenations: u64,
+    failed_rejuvenations: u64,
     constraint_recoveries: u64,
+    peak_mem: usize,
     resamples: u64,
     expand: ExpandCounts,
     expand_secs: f64,
@@ -82,7 +90,16 @@ fn add_counts(a: &mut ExpandCounts, b: &ExpandCounts) {
     a.add(b);
 }
 
-fn parse_args() -> (usize, u64, Mover, usize, u32, PriorConfig) {
+/// Belief options beyond `--max-states` / `--prior`.
+#[derive(Default)]
+struct Extra {
+    max_parents: Option<usize>,
+    lookback: usize,
+    replays: Option<u32>,
+}
+
+fn parse_args() -> (usize, u64, Mover, usize, u32, PriorConfig, Extra) {
+    let mut extra = Extra::default();
     let mut games = 20;
     let mut seed = 0u64;
     let mut mover = Mover::Random;
@@ -105,6 +122,9 @@ fn parse_args() -> (usize, u64, Mover, usize, u32, PriorConfig) {
             }
             "--max-states" => max_states = v.parse().expect("--max-states M"),
             "--max-plies" => max_plies = v.parse().expect("--max-plies P"),
+            "--max-parents" => extra.max_parents = Some(v.parse().expect("--max-parents N")),
+            "--lookback" => extra.lookback = v.parse().expect("--lookback N"),
+            "--replays" => extra.replays = Some(v.parse().expect("--replays N")),
             "--prior" => {
                 prior = match v.as_str() {
                     "softmax" => PriorConfig::default(),
@@ -113,14 +133,14 @@ fn parse_args() -> (usize, u64, Mover, usize, u32, PriorConfig) {
                 }
             }
             "-h" | "--help" => {
-                println!("belief_eval --games N --seed S [--mover random|greedy] [--max-states M] [--max-plies P] [--prior softmax|uniform]");
+                println!("belief_eval --games N --seed S [--mover random|greedy] [--max-states M] [--max-plies P] [--prior softmax|uniform] [--max-parents N] [--lookback N] [--replays N]");
                 std::process::exit(0);
             }
             other => panic!("unknown argument {other}"),
         }
         i += 2;
     }
-    (games, seed, mover, max_states, max_plies, prior)
+    (games, seed, mover, max_states, max_plies, prior, extra)
 }
 
 fn pct(sorted: &[usize], q: f64) -> usize {
@@ -132,9 +152,23 @@ fn pct(sorted: &[usize], q: f64) -> usize {
 }
 
 fn main() {
-    let (games, seed, mover, max_states, max_plies, prior) = parse_args();
+    let (games, seed, mover, max_states, max_plies, prior, extra) = parse_args();
+    let mut template = BeliefConfig {
+        max_states,
+        prior,
+        max_parents: extra.max_parents,
+        lookback: extra.lookback,
+        ..BeliefConfig::default()
+    };
+    if let Some(r) = extra.replays {
+        template.replay_attempts = r.min(2);
+        template.max_total_replays = r;
+    }
     println!(
-        "belief_eval: games={games} seed={seed} mover={mover:?} max_states={max_states} max_plies={max_plies} prior={:?} threads={}",
+        "belief_eval: games={games} seed={seed} mover={mover:?} max_states={max_states} max_parents={:?} lookback={} replays={} max_plies={max_plies} prior={:?} threads={}",
+        template.max_parents,
+        template.lookback,
+        template.max_total_replays,
         prior.kind,
         rayon::current_num_threads()
     );
@@ -151,10 +185,8 @@ fn main() {
             Belief::new(
                 c,
                 BeliefConfig {
-                    max_states,
                     seed: gseed.wrapping_mul(2).wrapping_add(c.index() as u64),
-                    prior,
-                    ..BeliefConfig::default()
+                    ..template.clone()
                 },
             )
         });
@@ -169,6 +201,7 @@ fn main() {
                 let obs = game.observation(b.me());
                 b.update(&obs);
                 let st = b.stats();
+                totals.peak_mem = totals.peak_mem.max(st.memory_bytes);
                 let opp_ply = side != b.me();
                 if opp_ply {
                     totals.expand_secs += st.last_update_seconds;
@@ -199,6 +232,8 @@ fn main() {
             let st = b.stats();
             totals.replay_recoveries += st.replay_recoveries;
             totals.failed_replays += st.failed_replays;
+            totals.rejuvenations += st.rejuvenations;
+            totals.failed_rejuvenations += st.failed_rejuvenations;
             totals.constraint_recoveries += st.constraint_recoveries;
             totals.resamples += st.resamples;
             totals.update_secs += st.total_update_seconds;
@@ -295,12 +330,24 @@ fn main() {
     let own: Vec<&Sample> = samples.iter().filter(|s| !s.opp_ply).collect();
     let mean_ms =
         |v: &[&Sample]| v.iter().map(|s| s.secs).sum::<f64>() * 1e3 / v.len().max(1) as f64;
+    let tail_ms = |v: &[&Sample]| {
+        let mut t: Vec<f64> = v.iter().map(|s| s.secs * 1e3).collect();
+        t.sort_by(|a, b| a.total_cmp(b));
+        let q = |x: f64| t.get(((t.len().max(1) - 1) as f64 * x).round() as usize).copied();
+        (q(0.95).unwrap_or(0.0), t.last().copied().unwrap_or(0.0))
+    };
+    let (opp95, oppmax) = tail_ms(&opp);
+    let (own95, ownmax) = tail_ms(&own);
     println!();
     println!(
-        "update time: opponent-ply {:.2} ms (n={}), own-ply {:.2} ms (n={})",
+        "update time: opponent-ply {:.2} ms (p95 {:.1}, max {:.1}; n={}), own-ply {:.2} ms (p95 {:.1}, max {:.1}; n={})",
         mean_ms(&opp),
+        opp95,
+        oppmax,
         opp.len(),
         mean_ms(&own),
+        own95,
+        ownmax,
         own.len()
     );
     let e = &totals.expand;
@@ -325,12 +372,15 @@ fn main() {
         );
     }
     println!(
-        "recoveries: {} replay ok, {} replay failed, {} constraint sampling; resamples: {}; peak |P| {}; bytes/state {}",
+        "recoveries: {} replay ok, {} replay failed, {} lookback ok, {} lookback failed, {} constraint sampling; resamples: {}; peak |P| {}; peak memory {:.1} MB; bytes/state {}",
         totals.replay_recoveries,
         totals.failed_replays,
+        totals.rejuvenations,
+        totals.failed_rejuvenations,
         totals.constraint_recoveries,
         totals.resamples,
         totals.peak_len,
+        totals.peak_mem as f64 / 1e6,
         std::mem::size_of::<fow_core::Position>() + 8
     );
     println!("total update time {:.1}s", totals.update_secs);
