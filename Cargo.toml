@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fow-core", "crates/fow-belief", "crates/fow-search", "crates/fow-py", "crates/fow-engine", "crates/fow-arena", "crates/fow-data", "crates/fow-agents"]
+members = ["crates/fow-core", "crates/fow-belief", "crates/fow-search", "crates/fow-py", "crates/fow-engine", "crates/fow-arena", "crates/fow-data", "crates/fow-agents", "crates/fow-rl"]
 
 [workspace.package]
 version = "0.1.0"

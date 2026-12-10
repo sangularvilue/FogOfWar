@@ -543,6 +543,69 @@ impl<E: Evaluator> Searcher<E> {
         moves.iter().copied().zip(scores).collect()
     }
 
+    /// [`Searcher::score_root_moves`] that is exact only near the top: every
+    /// root move is searched (once, at `depth`, in move-ordering order) with
+    /// the window `(best − margin, ∞)`, where `best` is the best score found
+    /// so far. Returns `(move, score, exact)` in [`Position::legal_moves`]
+    /// order: `exact` scores are the true fixed-depth values (as
+    /// [`Searcher::score_root_moves`] gives); the others are fail-soft
+    /// **upper bounds**, each at most `best − margin` for the final `best`.
+    /// Moves scoring more than `best − margin` are always exact (`margin`
+    /// is at least 1). A margin of [`crate::INF`] or more makes every score
+    /// exact.
+    ///
+    /// Bad moves are refuted at the first cutoff instead of being searched
+    /// with a full window, so this is much cheaper when most root moves are
+    /// clearly worse than the best (typical for one-ply + quiescence).
+    /// Which moves end up exact (and the bound values) depends on the move
+    /// order, i.e. on the searcher's killer / history state: call
+    /// [`Searcher::clear`] first for reproducible results.
+    pub fn score_root_moves_margin(
+        &mut self,
+        pos: &Position,
+        depth: u32,
+        margin: i32,
+    ) -> Vec<(Move, i32, bool)> {
+        self.begin(true, None, Instant::now());
+        let depth = depth.clamp(1, MAX_DEPTH) as i32;
+        self.nodes = 1;
+        let moves = pos.legal_moves();
+        let n = moves.len();
+        let margin = margin.max(1);
+        let mut out: Vec<(Move, i32, bool)> = moves.iter().map(|&m| (m, -INF, true)).collect();
+        let mut best = -INF;
+        let mut order: Vec<usize> = Vec::with_capacity(n);
+        for (i, &m) in moves.iter().enumerate() {
+            if pos.captures_king(m) {
+                out[i].1 = MATE;
+                best = MATE;
+            } else {
+                order.push(i);
+            }
+        }
+        let keys: Vec<i32> = moves
+            .iter()
+            .map(|&m| self.order_score(pos, m, None, 0))
+            .collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(keys[i]));
+        for i in order {
+            let child = pos.after(moves[i]);
+            let floor = if margin >= INF || best <= -INF + margin {
+                -INF
+            } else {
+                best - margin
+            };
+            let v = -self.negamax(&child, depth - 1, -INF, -floor, 1);
+            out[i].1 = v;
+            if v > floor {
+                best = best.max(v);
+            } else {
+                out[i].2 = false;
+            }
+        }
+        out
+    }
+
     /// Exact value (root's point of view) of a root child searched to
     /// `depth`, trying the root window `(alpha, beta)` first. A fail-soft
     /// result strictly inside the window is exact; otherwise it is a bound

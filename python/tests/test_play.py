@@ -599,3 +599,115 @@ def test_cli_help():
     assert out.returncode == 0
     for flag in ("--browser", "--port", "--models", "--no-open"):
         assert flag in out.stdout
+
+
+# --------------------------------------------------------------------------
+# updates: /api/update* (fogchess.play.updater; git + fake installer from conftest)
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def update_server(tmp_path, update_world, monkeypatch):
+    """A server whose UpdateManager follows update_world's origin/stable."""
+    from fogchess.play.updater import UpdateManager
+
+    monkeypatch.setenv("FOGCHESS_DATA_DIR", str(tmp_path / "data"))
+    extra = {"gated": lambda seed: (GatedOpponent(), "gated")}
+    catalog = Catalog(models_dir=tmp_path / "models", repo_root=None, extra=extra)
+    srv = PlayServer(catalog, min_think=0, prefs_file=tmp_path / "data" / "prefs.json")
+    srv.updates = UpdateManager(
+        update_world.updater(), prefs=srv.load_prefs, game_active=srv.game_active, restart=srv.restart, restart_delay=0.2
+    )
+    srv.start()
+    yield srv, update_world
+    srv.close()
+
+
+def wait_update(client, pred, timeout=30.0):
+    """Long-polls /api/update until pred(status)."""
+    st = client.ok("/api/update")
+    deadline = time.monotonic() + timeout
+    while not pred(st):
+        assert time.monotonic() < deadline, st
+        st = client.ok(f"/api/update?since={st['version']}")
+    return st
+
+
+def test_update_api_without_updater(client):
+    st = client.ok("/api/update")
+    assert st["available"] is False and st["state"] == "unavailable" and st["boot"]
+    for path in ("/api/update/check", "/api/update/install"):
+        status, err = client.call(path, {})
+        assert status == 409 and "not set up" in err["error"]
+    status, _ = client.call("/api/update", token=False)
+    assert status == 403
+
+
+def test_update_check_install_and_restart(update_server):
+    srv, w = update_server
+    c = Client(srv)
+    st = c.ok("/api/update")
+    assert st["available"] is True and st["state"] == "idle" and st["channel"] == "stable" and st["auto"] is True
+    new = w.push(message="Sharper engine")
+    st = c.ok("/api/update/check", {})
+    st = wait_update(c, lambda s: not s["busy"] and s["state"] != "checking")
+    assert st["state"] == "available" and st["check"]["behind"] == 1
+    assert st["check"]["commits"][0]["subject"] == "Sharper engine"
+    assert st["check"]["remote_short"] == new[:7] and st["check"]["local_short"] == w.head()[:7]
+    boot = st["boot"]
+    c.ok("/api/update/install", {})
+    st = wait_update(c, lambda s: s["state"] == "restarting")
+    assert "installed" in st["detail"]
+    assert srv.quit_event.wait(10) and srv.exit_code == 75  # the launcher starts it again
+    assert w.head() == new and len(w.calls()) == 1
+    # the restarted app reuses port and token (an open browser tab reconnects)
+    handoff = json.loads((srv.prefs_file.with_name("restart.json")).read_text())
+    assert handoff["port"] == srv.port and handoff["token"] == srv.token and boot == srv.boot
+
+
+def test_update_waits_for_the_game_in_progress(update_server):
+    srv, w = update_server
+    c = Client(srv)
+    w.push()
+    st = c.new({"kind": "gated"}, "black")  # the opponent thinks until released: game in progress
+    assert st["status"] == "thinking" and srv.game_active()
+    c.ok("/api/update/install", {})
+    st = wait_update(c, lambda s: not s["busy"] and s["state"] not in ("idle", "checking", "updating"))
+    assert st["state"] == "installed" and st["game_active"] is True
+    time.sleep(0.4)
+    assert not srv.quit_event.is_set() and srv.exit_code == 0
+    assert c.ok("/api/update/restart", {}) == {"ok": True}
+    assert srv.quit_event.wait(10) and srv.exit_code == 75
+
+
+def test_update_failure_is_reported(update_server):
+    srv, w = update_server
+    c = Client(srv)
+    w.push()
+    w.fail_next()
+    c.ok("/api/update/install", {})
+    st = wait_update(c, lambda s: s["state"] == "failed")
+    assert "see the log" in st["message"] and "keeps working" in st["detail"] and st["log"] in st["detail"]
+    assert st["failed"]["commit"] == w.head("origin/stable")
+    assert not srv.quit_event.is_set() and srv.exit_code == 0
+    # A check now shows the failure again (with a retry button in the page).
+    c.ok("/api/update/check", {})
+    st = wait_update(c, lambda s: not s["busy"] and s["state"] != "checking")
+    assert st["state"] == "failed"
+
+
+def test_update_prefs(update_server):
+    srv, _ = update_server
+    c = Client(srv)
+    v = c.ok("/api/update")["version"]
+    c.ok("/api/prefs", {"auto_update": False})
+    st = c.ok(f"/api/update?since={v}")  # the change wakes the long poll
+    assert st["auto"] is False and st["version"] > v
+    status, err = c.call("/api/prefs", {"auto_update": "no"})
+    assert status == 400
+    status, err = c.call("/api/prefs", {"update_channel": "--evil"})
+    assert status == 400
+    c.ok("/api/prefs", {"update_channel": "main"})
+    assert c.ok("/api/update")["channel"] == "main"
+    status, _ = c.call("/api/update?since=x")
+    assert status == 400

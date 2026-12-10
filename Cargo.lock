@@ -99,8 +99,20 @@ dependencies = [
  "fow-core",
  "fow-data",
  "fow-engine",
+ "fow-rl",
  "numpy",
  "pyo3",
+]
+
+[[package]]
+name = "fow-rl"
+version = "0.1.0"
+dependencies = [
+ "fow-agents",
+ "fow-core",
+ "fow-data",
+ "fow-engine",
+ "rayon",
 ]
 
 [[package]]

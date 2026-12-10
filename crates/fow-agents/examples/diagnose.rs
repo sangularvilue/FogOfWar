@@ -1,6 +1,7 @@
-//! Where does E5 lose? Referee-side diagnostics of `search` decisions
-//! (evaluation only: the referee inspects the agent's belief after the
-//! fact; the agent never sees any of this).
+//! Where does E5 (or E6) lose? Referee-side diagnostics of `search` or
+//! `issearch` decisions (`--search issearch:...` selects E6; evaluation
+//! only: the referee inspects the agent's belief after the fact; the agent
+//! never sees any of this).
 //!
 //! ```text
 //! cargo run --release -p fow-agents --example diagnose -- \
@@ -26,10 +27,16 @@
 //!   of P;
 //!
 //! and splits `avoidable` by the agent's own estimate P_kc(m) of the move
-//! it chose (0 = it never saw the danger in its sample).
+//! it chose (0 = it never saw the danger in its sample). Calibration: the
+//! sum of the agent's P_kc of its chosen moves over all decisions (the
+//! expected number of king-capturable events) next to the actual count.
 
 use std::collections::BTreeMap;
 
+use fow_agents::common::sample_worlds;
+use fow_agents::common::Tracker;
+use fow_agents::issearch::{IsSearchAgent, IsSearchConfig};
+use fow_agents::kingsafe::KingTest;
 use fow_agents::search::{SearchAgent, SearchConfig};
 use fow_agents::{make_agent, Agent};
 use fow_belief::eval as beval;
@@ -37,6 +44,73 @@ use fow_core::{Color, Game, Move};
 use fow_engine::{mix_seed, EngineConfig, Limits};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+
+/// The engine under test: E5 `search` or E6 `issearch`.
+enum Tested {
+    E5(SearchAgent),
+    E6(IsSearchAgent),
+}
+
+impl Tested {
+    fn new(spec: &str) -> Tested {
+        if spec.starts_with("issearch") {
+            Tested::E6(IsSearchAgent::new(
+                IsSearchConfig::parse(spec).expect("issearch spec"),
+            ))
+        } else {
+            Tested::E5(SearchAgent::new(
+                SearchConfig::parse(spec).expect("search spec"),
+            ))
+        }
+    }
+
+    fn new_game(&mut self, c: Color, seed: u64) {
+        match self {
+            Tested::E5(a) => a.new_game(c, seed),
+            Tested::E6(a) => a.new_game(c, seed),
+        }
+    }
+
+    fn observe(&mut self, obs: &fow_core::Observation) {
+        match self {
+            Tested::E5(a) => a.observe(obs),
+            Tested::E6(a) => a.observe(obs),
+        }
+    }
+
+    fn choose_move(&mut self, limits: &Limits) -> Move {
+        match self {
+            Tested::E5(a) => a.choose_move(limits),
+            Tested::E6(a) => a.choose_move(limits),
+        }
+    }
+
+    fn tracker(&self) -> &Tracker {
+        match self {
+            Tested::E5(a) => a.tracker(),
+            Tested::E6(a) => a.tracker(),
+        }
+    }
+
+    /// The agent's own P_kc estimate of `m` at its last decision.
+    fn chosen_kc(&self, m: Move) -> f64 {
+        let (moves, kc) = match self {
+            Tested::E5(a) => match a.last_decision() {
+                Some(d) => (d.moves.clone(), d.kc.clone()),
+                None => return 0.0,
+            },
+            Tested::E6(a) => match a.last_decision() {
+                Some(d) => (d.moves.clone(), d.kc.clone()),
+                None => return 0.0,
+            },
+        };
+        moves
+            .binary_search(&m)
+            .ok()
+            .and_then(|i| kc.get(i).copied())
+            .unwrap_or(0.0)
+    }
+}
 
 #[derive(Default, Clone)]
 struct Acc {
@@ -57,6 +131,16 @@ struct Acc {
     kc_avoidable_unseen: usize,
     kc_unavoidable: usize,
     chosen_kc_sum: f64,
+    /// Σ over all decisions of the agent's P_kc of the chosen move.
+    pred_kc_sum: f64,
+    /// Σ over all decisions of the exact P_kc over P (belief weights) of
+    /// the chosen move and of the safest move; decisions whose chosen move
+    /// is more than 0.05 riskier than the safest one.
+    exact_kc_sum: f64,
+    min_kc_sum: f64,
+    excess_decisions: usize,
+    /// The same with every state of P weighted equally.
+    flat_kc_sum: f64,
     lost_by_kc: usize,
     losses: usize,
     by_status: BTreeMap<&'static str, (usize, usize)>,
@@ -94,6 +178,11 @@ impl Acc {
         self.kc_avoidable_unseen += o.kc_avoidable_unseen;
         self.kc_unavoidable += o.kc_unavoidable;
         self.chosen_kc_sum += o.chosen_kc_sum;
+        self.pred_kc_sum += o.pred_kc_sum;
+        self.exact_kc_sum += o.exact_kc_sum;
+        self.min_kc_sum += o.min_kc_sum;
+        self.excess_decisions += o.excess_decisions;
+        self.flat_kc_sum += o.flat_kc_sum;
         self.lost_by_kc += o.lost_by_kc;
         self.losses += o.losses;
         for (k, v) in &o.by_status {
@@ -122,8 +211,7 @@ fn play(spec: &str, opp: &str, g: usize, seed: u64, max_plies: u32) -> Acc {
     } else {
         Color::Black
     };
-    let cfg = SearchConfig::parse(spec).expect("search spec");
-    let mut agent = SearchAgent::new(cfg);
+    let mut agent = Tested::new(spec);
     let mut other: Box<dyn Agent> = make_agent(opp).expect("opponent spec");
     agent.new_game(me, mix_seed(s, 1));
     other.new_game(!me, mix_seed(s, 2));
@@ -133,7 +221,7 @@ fn play(spec: &str, opp: &str, g: usize, seed: u64, max_plies: u32) -> Acc {
         ..Acc::default()
     };
     let mut pending = 0.0f64;
-    let observe = |agent: &mut SearchAgent, game: &Game, acc: &mut Acc, pending: &mut f64| {
+    let observe = |agent: &mut Tested, game: &Game, acc: &mut Acc, pending: &mut f64| {
         let before = agent.tracker().belief().stats().updates;
         agent.observe(&game.observation(me));
         let st = agent.tracker().belief().stats();
@@ -185,16 +273,27 @@ fn play(spec: &str, opp: &str, g: usize, seed: u64, max_plies: u32) -> Acc {
             let after = truth.after(m);
             let kc_true = fow_agents::common::king_capturable(&after, me);
             last_was_kc = kc_true;
+            let chosen_kc = agent.chosen_kc(m);
+            acc.pred_kc_sum += chosen_kc;
+            if !b.is_empty() {
+                // Exact risk over P of every legal move (referee-side).
+                let mut moves = truth.legal_moves().to_vec();
+                moves.sort_unstable();
+                let all = sample_worlds(b, b.len(), 0);
+                let kt = KingTest::new(&b.states()[0], &moves, me);
+                let pk = kt.probs(b.states(), &all);
+                let i = moves.binary_search(&m).expect("legal move");
+                let mn = pk.iter().copied().fold(f64::INFINITY, f64::min);
+                acc.exact_kc_sum += pk[i];
+                acc.min_kc_sum += mn;
+                acc.excess_decisions += (pk[i] > mn + 0.05) as usize;
+                let flat: Vec<(usize, f64)> =
+                    (0..b.len()).map(|k| (k, 1.0 / b.len() as f64)).collect();
+                acc.flat_kc_sum += kt.probs(b.states(), &flat)[i];
+            }
             if kc_true {
                 e.1 += 1;
                 acc.kc_events += 1;
-                let d = agent.last_decision().cloned().unwrap_or_default();
-                let chosen_kc = d
-                    .moves
-                    .binary_search(&m)
-                    .ok()
-                    .and_then(|i| d.kc.get(i).copied())
-                    .unwrap_or(0.0);
                 acc.chosen_kc_sum += chosen_kc;
                 if !contained {
                     acc.kc_belief_lost += 1;
@@ -367,6 +466,19 @@ fn main() {
     println!(
         "  mean P_kc estimate of the chosen move   {:.3}",
         a.chosen_kc_sum / a.kc_events.max(1) as f64
+    );
+    println!(
+        "  calibration: Σ P_kc(chosen) over all decisions {:.1} (agent's estimate) / {:.1} \
+         (exact over P) / {:.1} (states of P weighted equally) vs {} events",
+        a.pred_kc_sum, a.exact_kc_sum, a.flat_kc_sum, a.kc_events
+    );
+    println!(
+        "  risk taken: Σ min_m P_kc(m) over P {:.1}, so {:.1} expected events above the \
+         safest move; chosen move > safest + 0.05 in {} decisions ({:.2}%)",
+        a.min_kc_sum,
+        a.exact_kc_sum - a.min_kc_sum,
+        a.excess_decisions,
+        pc(a.excess_decisions, a.decisions)
     );
     for (k, (n, kc)) in &a.by_status {
         println!(

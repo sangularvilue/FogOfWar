@@ -35,7 +35,8 @@ say "Uninstalling Fog of War Chess"
 info "$BIN_DIR/fogchess-play, the menu entry, $PREFIX/venv"
 ask "Remove these?" y || { info "Nothing removed."; exit 0; }
 remove "$BIN_DIR/fogchess-play" "$DATA_HOME/applications/fogchess-play.desktop" \
-    "$PREFIX/venv" "$PREFIX/fogchess.png" "$PREFIX/logs"
+    "$PREFIX/venv" "$PREFIX/fogchess.png" "$PREFIX/logs" \
+    "$PREFIX/wheels" "$PREFIX/install.json" "$PREFIX/update-state.json" "$PREFIX/update.lock" "$PREFIX/restart.json"
 if [[ $ALL == 1 ]] || { [[ $FOG_YES == 0 ]] && ask "Also delete your networks ($PREFIX/models) and preferences?" n; }; then
     remove "$PREFIX/models" "$PREFIX/prefs.json"
     remove_dir_if_empty "$PREFIX"

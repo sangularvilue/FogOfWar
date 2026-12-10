@@ -5,6 +5,9 @@
 #   ./installer/macos/install.sh --yes      # accept every default
 #   ./installer/macos/install.sh --update   # pull, rebuild, refresh (also: update.sh)
 #
+# The app updates itself with `install.sh --update --no-pull --yes <the
+# options recorded in <prefix>/install.json>` (python/fogchess/play/updater.py).
+#
 # What it does, step by step (each step is skipped when already done, so it
 # is safe to run again):
 #   1. checks macOS, the CPU (Apple silicon or Intel) and the Xcode Command
@@ -14,10 +17,13 @@
 #      ~/Library/Application Support/FogOfWarChess/venv and installs maturin,
 #      NumPy, pywebview (native window) and PyTorch (neural networks; skip
 #      with --no-nn);
-#   4. builds the engine with `maturin build --release` and installs the wheel;
+#   4. builds the engine with `maturin build --release` and tests the wheel,
+#      then installs it (nothing in the venv is replaced before the new
+#      build works, so a failed update leaves the old installation working);
 #   5. copies the trained networks (models/*/best.pt, runs/train/*/best.pt) to .../models;
 #   6. creates ~/Applications/Fog of War Chess.app, a tiny bundle whose
-#      executable is a shell script that starts the venv's Python.
+#      executable is a shell script that becomes (exec) the venv's Python;
+#   7. records the checkout, these options and the commit in <prefix>/install.json.
 #
 # Nothing is installed outside those folders (plus ~/.cargo and ~/.rustup if
 # you let it install Rust). installer/macos/uninstall.sh removes it all.
@@ -41,6 +47,7 @@ APP_DIR="$HOME/Applications"
 LOG_DIR="$HOME/Library/Logs/FogOfWarChess"
 WITH_NN=1
 UPDATE=0
+NO_PULL=0
 FRESH=''
 PYTHON_ARG=''
 
@@ -60,6 +67,8 @@ Options:
   --python PATH    use this Python (3.9 or newer) for the venv
   --update         pull the latest changes first (git pull --ff-only), then
                    rebuild and refresh everything; same as update.sh
+  --no-pull        with --update: do not pull (the app's updater uses this;
+                   it has already brought the checkout up to date)
   --fresh          delete and recreate the virtual environment
   --dry-run        print what would be done without changing anything
   --help, -h       show this help
@@ -78,6 +87,7 @@ parse_args() {
             --python) [[ $# -ge 2 ]] || die "--python needs a path"; PYTHON_ARG=$2; shift ;;
             --python=*) PYTHON_ARG=${1#*=} ;;
             --update) UPDATE=1 ;;
+            --no-pull) NO_PULL=1 ;;
             --fresh) FRESH=fresh ;;
             --dry-run) FOG_DRY_RUN=1 ;;
             -h | --help) usage; exit 0 ;;
@@ -92,6 +102,9 @@ parse_args() {
     VENV="$PREFIX/venv"
     MODELS="$PREFIX/models"
     APP="$APP_DIR/$APP_NAME.app"
+    # What the app's updater passes to this script again (see install.json).
+    RECORD_ARGS=(--prefix "$PREFIX" --app-dir "$APP_DIR")
+    [[ $WITH_NN == 1 ]] || RECORD_ARGS+=(--no-nn)
 }
 
 # ------------------------------------------------------------- checks ----
@@ -160,6 +173,7 @@ pick_python() {
        https://www.python.org/downloads/macos/ and run this script again."
     fi
     ok "Python $PYTHON_VERSION: $PYTHON"
+    [[ -z $PYTHON_ARG ]] || RECORD_ARGS+=(--python "$PYTHON")
     case $PYTHON_VERSION in
         3.9.*) info "note: Python 3.9 works, but newer PyTorch releases need 3.10+; 'brew install python' gives you one." ;;
     esac
@@ -167,11 +181,10 @@ pick_python() {
 
 # ------------------------------------------------------- dependencies ----
 
+# The rest of the packages; maturin and NumPy come first (ensure_build_deps).
 install_deps() {
     say "Python packages"
-    pip_install "$VENV" --quiet --upgrade pip
-    # Build tool + the package's only runtime dependency.
-    pip_install "$VENV" --quiet "maturin>=1.9.4,<2" "numpy>=1.21"
+    pip_install "$VENV" --quiet --upgrade pip || warn "Could not upgrade pip (offline?); going on with the one there is."
     # Native window (WKWebView via PyObjC). Without it the GUI opens in the
     # default browser instead, so a failure here is not fatal.
     if venv_has "$VENV" webview; then
@@ -235,47 +248,61 @@ write_info_plist() {
 EOF
 }
 
-# write_launcher APP: Contents/MacOS/fogchess, the bundle's executable.
-# It replaces itself (exec) with the venv's Python running the GUI, so the
-# app's process is the game itself: quitting the window ends it.
+# write_launcher APP: Contents/MacOS/fogchess, the bundle's executable. It
+# replaces itself (exec) with the venv's Python running the GUI, so the app's
+# process is the game itself (one Dock icon; quitting the window ends it).
+# After an update the app restarts by executing itself again in the same
+# process (fogchess.play.app). An update rewrites this file while the app
+# runs: write_file puts a new file in its place (mv), and the script is one
+# { ...; exit; } block in any case.
 write_launcher() {
-    local app=$1 q_prefix q_repo
-    q_prefix=$(printf '%q' "$PREFIX")
-    q_repo=$(printf '%q' "$REPO")
-    write_file "$app/Contents/MacOS/$EXECUTABLE" 755 <<EOF
+    local app=$1
+    {
+        cat <<EOF
 #!/bin/bash
 # Launcher for "$APP_NAME", written by installer/macos/install.sh.
 # Re-run the installer to regenerate it; edits here are overwritten.
+#
+# Becomes (exec) the venv's Python running the app. After an update the app
+# restarts by executing itself again, in this same process.
+{
 set -u
-PREFIX=$q_prefix
-REPO=$q_repo
-LOG_DIR="\$HOME/Library/Logs/FogOfWarChess"
-HERE=\$(cd "\$(dirname "\$0")" && pwd -P)
-ICON="\$HERE/../Resources/AppIcon.icns"
+EOF
+        printf 'PREFIX=%q\n' "$PREFIX"
+        printf 'REPO=%q\n' "$REPO"
+        printf 'APP_NAME=%q\n' "$APP_NAME"
+        cat <<'EOF'
+LOG_DIR="$HOME/Library/Logs/FogOfWarChess"
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+ICON="$HERE/../Resources/AppIcon.icns"
+PY="$PREFIX/venv/bin/python"
 
-mkdir -p "\$LOG_DIR"
-LOG="\$LOG_DIR/fogchess-play.log"
-[ -f "\$LOG" ] && mv -f "\$LOG" "\$LOG.1"   # keep the previous run's log
+mkdir -p "$LOG_DIR"
+LOG="$LOG_DIR/fogchess-play.log"
+[ -f "$LOG" ] && mv -f "$LOG" "$LOG.1"   # keep the previous run's log
 
-if [ ! -x "\$PREFIX/venv/bin/python" ]; then
-    /usr/bin/osascript -e 'display alert "$APP_NAME" message "Its Python environment is missing. Run installer/macos/install.sh again."' >/dev/null 2>&1
+if [ ! -x "$PY" ]; then
+    /usr/bin/osascript -e "display alert \"$APP_NAME\" message \"Its Python environment is missing. Run installer/macos/install.sh again.\"" >/dev/null 2>&1
     exit 1
 fi
 
-export FOGCHESS_DATA_DIR="\$PREFIX"   # models, preferences
-export FOGCHESS_REPO="\$REPO"         # also list runs/train/*/best.pt from the checkout
-export PYTORCH_ENABLE_MPS_FALLBACK=1  # ops missing on Metal fall back to the CPU
-cd "\$HOME" || exit 1
+export FOGCHESS_DATA_DIR="$PREFIX"   # models, preferences, install.json
+export FOGCHESS_REPO="$REPO"         # the checkout: runs/train/*/best.pt, updates
+export PYTORCH_ENABLE_MPS_FALLBACK=1 # ops missing on Metal fall back to the CPU
+cd "$HOME" || exit 1
 
 # Older macOS versions pass a -psn_... argument to apps; drop it. Anything
-# else is passed on, e.g. open -a "$APP_NAME" --args --browser
+# else is passed on, e.g. open -a "Fog of War Chess" --args --browser
 args=()
-for a in "\$@"; do
-    case \$a in -psn_*) ;; *) args+=("\$a") ;; esac
+for a in "$@"; do
+    case $a in -psn_*) ;; *) args+=("$a") ;; esac
 done
 
-exec "\$PREFIX/venv/bin/python" -m fogchess.play --models "\$PREFIX/models" --app-icon "\$ICON" \${args[@]+"\${args[@]}"} >>"\$LOG" 2>&1
+exec "$PY" -m fogchess.play --models "$PREFIX/models" --app-icon "$ICON" ${args[@]+"${args[@]}"} >>"$LOG" 2>&1
+exit
+}
 EOF
+    } | write_file "$app/Contents/MacOS/$EXECUTABLE" 755
 }
 
 # make_icon APP: renders the icon with make_icon.py, scales it with sips and
@@ -332,16 +359,22 @@ main() {
 
     check_macos
     check_clt
-    [[ $UPDATE == 1 ]] && git_update "$REPO"
+    take_update_lock "$PREFIX" "${PYTHON_ARG:-}"   # not while the app updates itself
+    if [[ $UPDATE == 1 && $NO_PULL == 0 ]]; then git_update "$REPO"; fi
     ensure_rust
     pick_python
     ensure_venv "$PYTHON" "$VENV" "$FRESH"
+    say "Build tools"
+    ensure_build_deps "$VENV"
+    build_wheel "$REPO" "$VENV"   # nothing installed is replaced before this works
+    test_wheel "$VENV" "$WHEEL"
     install_deps
-    build_and_install "$REPO" "$VENV"
+    install_wheel "$VENV" "$WHEEL" "$PREFIX/wheels"
+    [[ $FOG_DRY_RUN == 1 ]] || rm -rf "$WHEEL_DIR"
     copy_models "$REPO" "$MODELS"
-    smoke_test "$VENV"
     make_app_bundle "$APP" "$(installed_version "$VENV")"
     run mkdir -p "$LOG_DIR"
+    write_install_record "$PREFIX" "$VENV" "$REPO" macos "${RECORD_ARGS[@]}"
 
     local run_cmd
     run_cmd=$(printf '%q' "$VENV/bin/fogchess-play")
@@ -359,9 +392,11 @@ main() {
 
         $run_cmd
 
-    Logs:      $LOG_DIR/fogchess-play.log
+    Logs:      $LOG_DIR/fogchess-play.log  (updates: update.log)
     Networks:  $MODELS  (put more .pt files here, one folder each)
-    Update:    installer/macos/update.sh     Remove: installer/macos/uninstall.sh
+    Updates:   the app installs new versions of the stable branch by itself
+               (Updates panel; or: $run_cmd --update)
+    Remove:    installer/macos/uninstall.sh
 
 EOF
 }

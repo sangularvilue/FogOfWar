@@ -68,6 +68,8 @@ if pgrep -f "$PREFIX/venv/bin/python -m fogchess.play" >/dev/null 2>&1; then
 fi
 
 remove "$APP" "$PREFIX/venv" "$LOG_DIR"
+# The installer's and the updater's own files.
+remove "$PREFIX/wheels" "$PREFIX/install.json" "$PREFIX/update-state.json" "$PREFIX/update.lock" "$PREFIX/restart.json"
 
 n_models=0
 if [[ -d $PREFIX/models ]]; then

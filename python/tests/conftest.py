@@ -130,3 +130,158 @@ def equivalent_pairs(
             sb.append(ob)
             diff.append(_hidden_key(ga) != _hidden_key(gb))
         yield sa, sb, diff
+
+
+# --------------------------------------------------------------------------
+# Self-update tests (fogchess.play.updater): git repositories + fake installer
+# --------------------------------------------------------------------------
+
+FAKE_INSTALLER = r'''
+"""Stands in for installer/*/install.sh: records how it was called, prints a
+few lines, and exits with the code in ./exit_code (default 0). Like the real
+installer it records the commit it built in <prefix>/install.json, unless
+./no_record exists."""
+import fcntl, json, os, subprocess, sys
+here = os.path.dirname(os.path.abspath(__file__))
+prefix = os.environ["FAKE_PREFIX"]
+lock_held = False
+fd = os.open(os.path.join(prefix, "update.lock"), os.O_RDWR | os.O_CREAT)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    fcntl.flock(fd, fcntl.LOCK_UN)
+except OSError:
+    lock_held = True
+os.close(fd)
+head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+call = {"argv": sys.argv[1:], "cwd": os.getcwd(), "head": head, "lock_held": lock_held,
+        "app": open("app.txt").read(), "stdin_tty": os.isatty(0),
+        "locked_env": os.environ.get("FOGCHESS_UPDATE_LOCKED")}
+with open(os.path.join(here, "calls.jsonl"), "a") as f:
+    f.write(json.dumps(call) + "\n")
+print("==> Building the engine (fake)")
+print("==> Installing fogchess (fake)", flush=True)
+code = int(open(os.path.join(here, "exit_code")).read()) if os.path.exists(os.path.join(here, "exit_code")) else 0
+if code == 0 and not os.path.exists(os.path.join(here, "no_record")):
+    path = os.path.join(prefix, "install.json")
+    rec = json.load(open(path)) if os.path.exists(path) else {}
+    rec["commit"] = head
+    json.dump(rec, open(path, "w"))
+if code:
+    print("error: the build failed (fake)", file=sys.stderr)
+sys.exit(code)
+'''
+
+
+def git(cwd, *args: str) -> str:
+    import subprocess
+
+    p = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    if p.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} failed:\n{p.stdout}\n{p.stderr}")
+    return p.stdout.strip()
+
+
+class UpdateWorld:
+    """``origin.git`` (bare, branches ``main`` and ``stable``), ``dev`` (a
+    clone that pushes new commits) and ``checkout`` (the user's clone the app
+    was installed from, on ``stable``), plus a prefix with ``install.json``
+    and a fake installer (see FAKE_INSTALLER)."""
+
+    def __init__(self, tmp, branch: str = "stable"):
+        import json
+        import sys
+
+        self.tmp = tmp
+        self.origin = tmp / "origin.git"
+        self.dev = tmp / "dev"
+        self.checkout = tmp / "checkout"
+        self.prefix = tmp / "prefix"
+        self.logs = tmp / "logs"
+        self.fake_dir = tmp / "fake"
+        self.prefix.mkdir()
+        self.fake_dir.mkdir()
+        self.dev.mkdir()
+        git(self.dev, "init", "-q", "-b", "main")
+        (self.dev / ".gitignore").write_text("/runs/\n__pycache__/\n")
+        (self.dev / "app.txt").write_text("v1\n")
+        git(self.dev, "add", "-A")
+        git(self.dev, "commit", "-q", "-m", "Initial version")
+        git(self.dev, "branch", "stable")
+        git(tmp, "init", "-q", "--bare", str(self.origin))
+        git(self.dev, "remote", "add", "origin", str(self.origin))
+        git(self.dev, "push", "-q", "origin", "main", "stable")
+        git(tmp, "clone", "-q", "--branch", branch, str(self.origin), str(self.checkout))
+        self.fake = self.fake_dir / "install.py"
+        self.fake.write_text(FAKE_INSTALLER)
+        self.installer = [sys.executable, str(self.fake)]
+        self.record_args = ["--prefix", str(self.prefix), "--app-dir", str(tmp / "Apps"), "--no-nn"]
+        self.write_record(commit=self.head())
+
+    def write_record(self, **extra):
+        import json
+
+        rec = {"schema": 1, "platform": "linux", "repo": str(self.checkout), "args": self.record_args}
+        rec.update(extra)
+        (self.prefix / "install.json").write_text(json.dumps(rec))
+
+    def head(self, ref: str = "HEAD") -> str:
+        return git(self.checkout, "rev-parse", ref)
+
+    def branch(self) -> str:
+        return git(self.checkout, "branch", "--show-current")
+
+    def push(self, branch: str = "stable", text: str = "v2\n", message: str = "Version 2") -> str:
+        """Commits app.txt = text on ``branch`` in dev and pushes it."""
+        git(self.dev, "switch", "-q", branch)
+        git(self.dev, "pull", "-q", "--ff-only", "origin", branch)
+        (self.dev / "app.txt").write_text(text)
+        git(self.dev, "commit", "-q", "-am", message)
+        git(self.dev, "push", "-q", "origin", branch)
+        return git(self.dev, "rev-parse", "HEAD")
+
+    def calls(self):
+        import json
+
+        f = self.fake_dir / "calls.jsonl"
+        return [json.loads(line) for line in f.read_text().splitlines()] if f.exists() else []
+
+    def fail_next(self, code: int = 1) -> None:
+        (self.fake_dir / "exit_code").write_text(str(code))
+
+    def succeed_next(self) -> None:
+        (self.fake_dir / "exit_code").unlink(missing_ok=True)
+
+    def updater(self, **kw):
+        from fogchess.play.updater import Updater
+
+        kw.setdefault("installer", self.installer)
+        kw.setdefault("log_dir", self.logs)
+        return Updater(self.checkout, self.prefix, **kw)
+
+
+@pytest.fixture
+def git_isolated(tmp_path, monkeypatch):
+    """git that ignores the user's configuration (identity, signing, ...)."""
+    import shutil
+
+    if shutil.which("git") is None:
+        pytest.skip("needs git")
+    cfg = tmp_path / "gitconfig"
+    cfg.write_text(
+        "[user]\n\tname = Fog Test\n\temail = fog@example.invalid\n"
+        "[init]\n\tdefaultBranch = main\n[advice]\n\tdetachedHead = false\n[commit]\n\tgpgsign = false\n"
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for k in (
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_SSH_COMMAND",
+        "FOGCHESS_REPO", "FOGCHESS_UPDATE_CHANNEL", "FOGCHESS_AUTO_UPDATE", "FOGCHESS_UPDATE_INSTALLER", "FOGCHESS_LAUNCHER",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+
+@pytest.fixture
+def update_world(tmp_path, git_isolated, monkeypatch):
+    world = UpdateWorld(tmp_path)
+    monkeypatch.setenv("FAKE_PREFIX", str(world.prefix))
+    return world

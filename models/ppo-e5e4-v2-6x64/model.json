@@ -1,0 +1,4 @@
+{
+ "name": "ppo-e5e4-v2-6x64",
+ "description": "PPO fine-tune of e5e4-imitation-v2-6x64 (league: E4 bayes, guardian, E5 search, own snapshots)"
+}
