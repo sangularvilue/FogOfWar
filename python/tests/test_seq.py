@@ -295,12 +295,20 @@ def small_config(**kw):
     return SeqConfig(**{"d_model": 32, "layers": 2, "heads": 2, "mlp_ratio": 2, **kw})
 
 
-@pytest.mark.parametrize("kw", [{}, {"decoder_cross": False}, {"belief_head": False}, {"decoder_layers": 2}])
+@pytest.mark.parametrize(
+    "kw", [{}, {"decoder_cross": False}, {"belief_head": False}, {"decoder_layers": 2}, {"square_link": True},
+           {"square_link": True, "chunk": 3}])
 def test_incremental_equals_full_sequence(games_dir, kw):
     torch.manual_seed(0)
     _, out, _ = games_dir
     d = sdata.load_seq_data(out)
+    kw = dict(kw)
+    chunk = kw.pop("chunk", 1)  # observations per extend() call (decisions only at chunk ends)
     m = SeqNet(small_config(**kw)).eval()
+    if kw.get("square_link"):
+        with torch.no_grad():  # make the link matter (it starts near zero)
+            for blk in m.blocks:
+                blk.link.weight.normal_(0, 0.3)
     streams = [0, 1, 6, 9]
     b = sdata.to_torch(sdata.collate(d, streams))
     with torch.no_grad():
@@ -314,15 +322,36 @@ def test_incremental_equals_full_sequence(games_dir, kw):
         steps = np.flatnonzero(toks[:, 0] != 0)
         decs = set(d.decision_token[d.stream_decisions[s]].tolist())
         prev = 0
-        for t in steps:
-            m.extend(st, toks[prev: t + 1])
-            prev = t + 1
+        for i, t in enumerate(steps):
+            if t in decs or (i + 1) % chunk == 0 or i == steps.size - 1:
+                m.extend(st, toks[prev: t + 1])
+                prev = t + 1
             if t in decs:
                 o = m.decide(st)
                 for key, v in o.items():
                     torch.testing.assert_close(v, full[key][k], atol=2e-5, rtol=1e-4)
                 k += 1
+        assert st.length == toks.shape[0]
     assert k == b["dec_b"].shape[0]
+
+
+def test_prev_same_square(games_dir):
+    t = np.zeros((6, 8), np.int32)
+    t[:, 0] = [0, 0, 1, 0, 0, 2]
+    t[:, 2] = [12, 28, 64, 12, 28, 0]
+    assert sdata.prev_same_square(t).tolist() == [-1, -1, -1, 0, 1, -1]
+    _, out, _ = games_dir
+    d = sdata.load_seq_data(out)
+    for s in (0, 3):
+        toks = d.stream_tokens(s)
+        last, want = {}, []
+        for i, row in enumerate(toks):
+            if row[0] == 0:
+                want.append(last.get(int(row[2]), -1))
+                last[int(row[2])] = i
+            else:
+                want.append(-1)
+        assert sdata.prev_same_square(toks).tolist() == want
 
 
 def test_policy_layout_and_parameter_count():

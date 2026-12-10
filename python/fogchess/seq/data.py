@@ -450,6 +450,22 @@ def slot_indices(tokens: np.ndarray, decision_tokens: np.ndarray) -> np.ndarray:
     return pos[np.asarray(decision_tokens, np.int64)]
 
 
+def prev_same_square(tokens: np.ndarray) -> np.ndarray:
+    """For each token row of a stream, the index of the previous square
+    token about the same oriented square (``-1`` for the first one and for
+    step tokens): int64 ``(T,)``. An index structure over the tokens like
+    :func:`slot_indices` (``SeqConfig.square_link``)."""
+    prev = np.full(tokens.shape[0], -1, np.int64)
+    idx = np.flatnonzero(tokens[:, 0] == 0)
+    if idx.size:
+        sq = tokens[idx, 2].astype(np.int64)
+        order = np.lexsort((idx, sq))
+        si, ss = idx[order], sq[order]
+        same = np.concatenate([[False], ss[1:] == ss[:-1]])
+        prev[si] = np.where(same, np.concatenate([[-1], si[:-1]]), -1)
+    return prev
+
+
 def unpack_mask64(m: np.ndarray) -> np.ndarray:
     """uint64 bitboards → bool ``(N, 64)`` (bit i → column i)."""
     b = np.ascontiguousarray(m, dtype="<u8").view(np.uint8).reshape(-1, 8)
@@ -471,6 +487,7 @@ def collate(data: SeqData, streams: Sequence[int], value_blend: float = 0.0,
 
     * ``tokens`` int64 (B, T, 8), padded with rows of type ``PAD_TYPE``
       (after every real token, so causal attention never sees them);
+    * ``prev`` int64 (B, T): :func:`prev_same_square` (-1 on padding);
     * ``lengths`` int64 (B,);
     * per decision (N_b, ordered by stream then ply): ``dec_b`` (row),
       ``dec_t`` (step-token index), ``slots`` int64 (N_b, 64)
@@ -489,10 +506,12 @@ def collate(data: SeqData, streams: Sequence[int], value_blend: float = 0.0,
     t_max = int(lens.max())
     toks = np.zeros((b, t_max, fc.TOKEN_FIELDS), np.int64)
     toks[:, :, 0] = PAD_TYPE
+    prev = np.full((b, t_max), -1, np.int64)
     dec_list, dec_b, slots = [], [], []
     for i, s in enumerate(streams):
         st = data.stream_tokens(int(s))
         toks[i, : st.shape[0]] = st
+        prev[i, : st.shape[0]] = prev_same_square(st)
         # pad rows carry the last ply (harmless positions)
         toks[i, st.shape[0]:, 1] = st[-1, 1]
         d = data.stream_decisions[int(s)]
@@ -505,6 +524,7 @@ def collate(data: SeqData, streams: Sequence[int], value_blend: float = 0.0,
     n = dec.size
     out = {
         "tokens": toks,
+        "prev": prev,
         "lengths": lens.astype(np.int64),
         "dec_b": np.concatenate(dec_b),
         "dec_t": data.decision_token[dec].astype(np.int64),

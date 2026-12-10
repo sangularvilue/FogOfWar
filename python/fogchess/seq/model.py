@@ -8,7 +8,11 @@ Input: token rows of :class:`fogchess.Tokenizer` (int ``(B, T, 8)``; columns
   ``+ type + f(ply)`` (sinusoidal ply features through a linear layer).
 * **Trunk**: ``layers`` pre-LN transformer blocks, causal self-attention
   with rotary position embeddings whose position is the **ply** (tokens of
-  one observation share it, so attention sees time in plies).
+  one observation share it, so attention sees time in plies). Optional
+  ``square_link``: each block first adds a projection of its input at the
+  *previous token about the same square* — a pure index over the stream
+  (like the slot pointers below), so a square's history is one hop per
+  layer away instead of having to be found by content-based attention.
 * **Decision read-out** at the step token of every observation where the
   player is to move. A *square-slot decoder* builds 64 square vectors: slot
   ``s`` starts from the trunk state of the latest token about square ``s``
@@ -65,6 +69,9 @@ class SeqConfig:
     value_hidden: int = 128
     rope_base: float = 1000.0
     dropout: float = 0.0
+    #: Trunk blocks read the block input at the previous token about the
+    #: same square (False in checkpoints that predate the option).
+    square_link: bool = False
     model_type: str = MODEL_TYPE
     token_format_version: int = fc.TOKEN_FORMAT_VERSION
     extra: Dict[str, Any] = field(default_factory=dict)
@@ -126,6 +133,20 @@ class Block(nn.Module):
         self.ln2 = nn.LayerNorm(d)
         self.mlp = MLP(d, cfg.mlp_ratio, cfg.dropout)
         self.drop = nn.Dropout(cfg.dropout)
+        if cfg.square_link:
+            self.ln_link = nn.LayerNorm(d)
+            self.link = nn.Linear(d, d)
+        else:
+            self.link = None
+
+    def add_link(self, x, src, prev):
+        """``x + link(src[prev])`` where ``prev >= 0`` (B, n): ``src``
+        (B, T, d) holds this block's inputs of the stream so far."""
+        if self.link is None:
+            return x
+        g = torch.gather(src, 1, prev.clamp_min(0)[..., None].expand(-1, -1, src.shape[-1]))
+        zero = torch.zeros((), dtype=x.dtype, device=x.device)
+        return x + torch.where((prev >= 0)[..., None], self.link(self.ln_link(g)), zero)
 
     def qkv_heads(self, x, cos, sin):
         b, t, _ = x.shape
@@ -137,12 +158,19 @@ class Block(nn.Module):
         x = x + self.drop(self.proj(y.transpose(1, 2).reshape(b, t, -1)))
         return x + self.mlp(self.ln2(x))
 
-    def forward(self, x, cos, sin):
+    def forward(self, x, cos, sin, prev=None):
+        if self.link is not None:
+            x = self.add_link(x, x, prev)
         q, k, v = self.qkv_heads(x, cos, sin)
         return self.finish(x, F.scaled_dot_product_attention(q, k, v, is_causal=True))
 
-    def extend(self, x, cos, sin, cache: Optional[List[torch.Tensor]]):
-        """New tokens ``x`` (1, n, d) after the cached keys/values."""
+    def extend(self, x, cos, sin, cache: Optional[List[torch.Tensor]], prev=None):
+        """New tokens ``x`` (1, n, d) after the cached keys/values (and,
+        with ``square_link``, the cached block inputs)."""
+        xin = None
+        if self.link is not None:
+            xin = x if not cache else torch.cat([cache[2], x], dim=1)
+            x = self.add_link(x, xin, prev)
         q, k, v = self.qkv_heads(x, cos, sin)
         if cache:
             k = torch.cat([cache[0], k], dim=2)
@@ -153,7 +181,7 @@ class Block(nn.Module):
             qi = torch.arange(total - n, total, device=x.device)[:, None]
             mask = torch.arange(total, device=x.device)[None, :] <= qi
         y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
-        return self.finish(x, y), [k, v]
+        return self.finish(x, y), ([k, v] if xin is None else [k, v, xin])
 
 
 class SlotLayer(nn.Module):
@@ -338,12 +366,16 @@ class SeqNet(nn.Module):
 
     # -- full sequences (training) --------------------------------------------
 
-    def trunk(self, tokens: torch.Tensor) -> torch.Tensor:
-        """Normed trunk outputs (B, T, d) of token rows (B, T, 8)."""
+    def trunk(self, tokens: torch.Tensor, prev: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Normed trunk outputs (B, T, d) of token rows (B, T, 8); ``prev``
+        (B, T): previous token about the same square (-1 none), needed with
+        ``square_link`` (:func:`fogchess.seq.data.prev_same_square`)."""
+        if self.config.square_link and prev is None:
+            raise ValueError("square_link needs the batch's `prev` indices")
         cos, sin = self.rope.cos_sin(tokens[..., 1])
         x = self.embed(tokens)
         for blk in self.blocks:
-            x = blk(x, cos, sin)
+            x = blk(x, cos, sin, prev)
         return self.ln_f(x)
 
     def forward(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
@@ -353,7 +385,7 @@ class SeqNet(nn.Module):
         tokens = batch["tokens"]
         dec_b, dec_t, slots = batch["dec_b"], batch["dec_t"], batch["slots"]
         bsz = tokens.shape[0]
-        mem = self.trunk(tokens)
+        mem = self.trunk(tokens, batch.get("prev"))
         cos, sin = self.rope.cos_sin(tokens[..., 1])
         mem_kv = self._mem_kv(mem, cos, sin)
         # decisions -> (B, D) layout (dec_b is non-decreasing). The index
@@ -389,15 +421,25 @@ class SeqNet(nn.Module):
     def extend(self, state: SeqState, rows: Any) -> SeqState:
         """Appends token rows (k, 8) of the next observation(s)."""
         dev = self.ln_f.weight.device
-        rows_t = torch.as_tensor(rows, dtype=torch.long, device=dev).view(1, -1, fc.TOKEN_FIELDS)
-        k = rows_t.shape[1]
+        r = torch.as_tensor(rows, dtype=torch.long).view(-1, fc.TOKEN_FIELDS).tolist()
+        k = len(r)
         if k == 0:
             return state
+        rows_t = torch.tensor(r, dtype=torch.long, device=dev).view(1, k, fc.TOKEN_FIELDS)
         base = state.length
+        prev = []
+        for j, row in enumerate(r):
+            state.plies.append(int(row[1]))
+            if row[0] == 0:
+                prev.append(state.slots[int(row[2])])
+                state.slots[int(row[2])] = base + j
+            else:
+                prev.append(-1)
+        prev_t = torch.tensor(prev, dtype=torch.long, device=dev).view(1, k) if self.config.square_link else None
         cos, sin = self.rope.cos_sin(rows_t[..., 1])
         x = self.embed(rows_t)
         for i, blk in enumerate(self.blocks):
-            x, state.caches[i] = blk.extend(x, cos, sin, state.caches[i])
+            x, state.caches[i] = blk.extend(x, cos, sin, state.caches[i], prev_t)
         x = self.ln_f(x)
         state.mem = x if state.mem is None else torch.cat([state.mem, x], dim=1)
         kv = self._mem_kv(x, cos, sin)
@@ -406,11 +448,6 @@ class SeqNet(nn.Module):
                 state.mem_kv = kv
             else:
                 state.mem_kv = [[torch.cat([a, b], dim=2) for a, b in zip(old, new)] for old, new in zip(state.mem_kv, kv)]
-        r = rows_t[0].cpu().tolist()
-        for j, row in enumerate(r):
-            state.plies.append(int(row[1]))
-            if row[0] == 0:
-                state.slots[int(row[2])] = base + j
         state.last_row = r[-1]
         return state
 
