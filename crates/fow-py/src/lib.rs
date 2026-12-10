@@ -18,7 +18,8 @@
 //! | `Engine` | a Rust engine (fow-engine) behind the `Opponent` protocol; observations only |
 //! | `FeatureEncoder` | fow-data NN features from one player's observation stream |
 //! | `generate_games` | parallel engine-vs-engine imitation data (GIL released) |
-//! | `engine_names`, `engine_help` | the engines `Engine` / `generate_games` accept |
+//! | `engine_names`, `engine_help`, `engine_info` | the engines `Engine` / `generate_games` accept |
+//! | `Belief` | fow-belief tracker over one player's own observation stream; per-square marginals |
 //! | `NUM_PLANES`, `NUM_ACTIONS`, `NUM_FEATURE_PLANES`, `FEATURES_VERSION`, `FEATURE_PLANE_NAMES`, `WHITE`, `BLACK`, `START_FEN` | constants |
 //!
 //! Agents are constructed in exactly one place, [`agents::build_agent`].
@@ -30,6 +31,7 @@
 
 pub mod agents;
 mod batch;
+mod belief;
 pub mod codec;
 mod datagen;
 mod features;
@@ -39,7 +41,8 @@ mod outcome;
 pub mod tensors;
 mod util;
 
-pub use agents::{build_agent, PyEngine};
+pub use agents::{build_agent, registry, PyEngine};
+pub use belief::PyBelief;
 pub use features::PyFeatureEncoder;
 
 pub use game::PyGame;
@@ -64,6 +67,8 @@ fn _fogchess(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(datagen::generate_games, m)?)?;
     m.add_function(wrap_pyfunction!(agents::engine_names, m)?)?;
     m.add_function(wrap_pyfunction!(agents::engine_help, m)?)?;
+    m.add_function(wrap_pyfunction!(agents::engine_info, m)?)?;
+    m.add_class::<PyBelief>()?;
     m.add("NUM_FEATURE_PLANES", fow_data::NUM_FEATURE_PLANES)?;
     m.add("FEATURES_VERSION", fow_data::FEATURES_VERSION)?;
     m.add("FEATURE_PLANE_NAMES", fow_data::PLANE_NAMES.to_vec())?;

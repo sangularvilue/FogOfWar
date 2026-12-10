@@ -24,7 +24,13 @@ gym = ["gymnasium>=0.29"]
 # fogchess.nn (training / NNAgent); on Linux without a GPU prefer the CPU
 # wheel: pip install torch --index-url https://download.pytorch.org/whl/cpu
 nn = ["torch>=2.1"]
+# fogchess.play in a native window (WKWebView on macOS); without it the GUI
+# opens in the default web browser.
+gui = ["pywebview>=5"]
 test = ["pytest>=7", "gymnasium>=0.29"]
+
+[project.scripts]
+fogchess-play = "fogchess.play.app:main"
 
 [tool.maturin]
 manifest-path = "crates/fow-py/Cargo.toml"

@@ -171,7 +171,16 @@ class Engine:
     """A Rust engine behind the Opponent protocol. Accepts only Observations
     (anything else, in particular a Game, raises TypeError)."""
 
-    def __init__(self, spec: str, seed: int = 0, nodes: Optional[int] = None, depth: Optional[int] = None) -> None: ...
+    def __init__(
+        self,
+        spec: str,
+        seed: int = 0,
+        nodes: Optional[int] = None,
+        depth: Optional[int] = None,
+        time_ms: Optional[int] = None,
+    ) -> None:
+        """``time_ms``: wall-clock limit per move for searching engines that
+        support it (not reproducible; for interactive play)."""
     def reset(self, color: int, seed: Optional[int] = None) -> None: ...
     def observe(self, obs: Observation) -> None: ...
     def act(self, obs: Observation) -> int:
@@ -188,7 +197,32 @@ class Engine:
     @property
     def seed(self) -> int: ...
     @property
+    def limits(self) -> dict[str, Optional[int]]:
+        """{"nodes", "depth", "time_ms"} as passed to the constructor."""
+    @property
     def color(self) -> Optional[int]: ...
+
+class Belief:
+    """Positions consistent with ONE player's own observation stream
+    (fow-belief): exact while |P| <= max_states, an unbiased weighted sample
+    beyond. Accepts only that player's Observations (a Game raises
+    TypeError, the other player's observation ValueError)."""
+
+    def __init__(self, color: int, max_states: int = 100000, seed: int = 0) -> None: ...
+    def update(self, obs: Observation) -> None:
+        """Feed every observation of the stream, in order (GIL released)."""
+    def marginals(self) -> npt.NDArray[np.float32]:
+        """(7, 8, 8), observer orientation: P(enemy P,N,B,R,Q,K on the
+        square), then P(empty)."""
+    def __len__(self) -> int: ...
+    @property
+    def color(self) -> int: ...
+    @property
+    def ply(self) -> int: ...
+    @property
+    def status(self) -> str:
+        """"exact", "sampled" or "approximate"."""
+    def entropy(self) -> float: ...
 
 class FeatureEncoder:
     """NN input features (v1, docs/FEATURES.md) from one player's own
@@ -231,3 +265,6 @@ def generate_games(
 
 def engine_names() -> list[str]: ...
 def engine_help() -> str: ...
+def engine_info() -> list[dict[str, Any]]:
+    """Per engine of engine_names(): {"name", "id", "summary",
+    "params": [{"key", "default", "help"}, ...]}."""

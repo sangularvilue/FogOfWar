@@ -18,8 +18,10 @@ Quick reference
 ``SingleAgentEnv``                      gym-style env vs an ``Opponent``
 ``Engine(spec, seed=0)``                Rust engine (random/greedy/scout/guardian) as an ``Opponent``
 ``FeatureEncoder``                      NN input features from one player's observation stream
+``Belief(color)``                      positions consistent with one player's own observations; marginals
 ``generate_games``                      parallel engine-vs-engine imitation data (dict of arrays)
 ``fogchess.nn``                         PyTorch model / training / NNAgent (needs torch; import explicitly)
+``fogchess.play``                       desktop GUI: play against any engine or network (``python -m fogchess.play``)
 """
 
 from ._fogchess import (
@@ -32,6 +34,7 @@ from ._fogchess import (
     OBS_BYTES_LEN,
     START_FEN,
     WHITE,
+    Belief,
     Engine,
     FeatureEncoder,
     Game,
@@ -41,6 +44,7 @@ from ._fogchess import (
     __version__,
     encode_batch,
     engine_help,
+    engine_info,
     engine_names,
     generate_games,
     stack_masks,
@@ -69,6 +73,7 @@ __all__ = [
     "OBS_BYTES_LEN",
     "START_FEN",
     "WHITE",
+    "Belief",
     "CallableOpponent",
     "Engine",
     "FeatureEncoder",
@@ -84,6 +89,7 @@ __all__ = [
     "as_opponent",
     "encode_batch",
     "engine_help",
+    "engine_info",
     "engine_names",
     "generate_games",
     "play_game",

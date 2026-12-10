@@ -1,0 +1,995 @@
+<!doctype html>
+<html lang="en" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Fog of War Chess</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232a3140'/%3E%3Cpath d='M0 40h64v24H0z' fill='%23596273' opacity='.55'/%3E%3Cpath d='M29 10h6v5h5v6h-5v6h-6v-6h-5v-6h5zM20 50h24l2-6c3-6 5-10 5-14 0-5-5-8-10-6-4 2-6 3-9 3s-5-1-9-3c-5-2-10 1-10 6 0 4 2 8 5 14z' fill='%23f3efe6'/%3E%3C/svg%3E">
+<!--
+  Fog of War Chess — the page of `python -m fogchess.play`.
+  Self-contained: no external resources (enforced by the server's CSP).
+  Everything it shows during a game comes from /api/state, which carries
+  only the player's own view; the true board arrives only after the game.
+-->
+<style>
+:root {
+  --bg: #f3f0e9; --panel: #fbfaf6; --card: #ffffff; --ink: #23252b; --muted: #6c707a; --line: #e3ded3;
+  --accent: #3b68a3; --accent-ink: #ffffff; --accent-soft: rgba(59,104,163,.12);
+  --good: #2f8a57; --bad: #c2453b; --warn: #c27a2c;
+  --sq-l: #ebe4d2; --sq-d: #93a5b6;
+  --coord-l: #7d8c99; --coord-d: #f2ede2;
+  --fog-l: #4a5260; --fog-d: #414856; --mist: .85;
+  --last: rgba(232, 172, 64, .48); --sel: rgba(59,104,163,.45);
+  --dot: rgba(30, 38, 52, .32); --ring: rgba(30, 38, 52, .38);
+  --heat: 222, 92, 58;
+  --small-b-stroke: #121116;
+  --shadow: 0 1px 2px rgba(0,0,0,.06), 0 6px 24px rgba(30,30,40,.08);
+  --board-shadow: 0 2px 6px rgba(20,25,35,.18), 0 18px 48px rgba(20,25,35,.16);
+  --panel-w: 360px;
+}
+:root[data-theme="dark"] {
+  --bg: #15171b; --panel: #1c1f24; --card: #23272d; --ink: #e8e5de; --muted: #969ca7; --line: #30353d;
+  --accent: #6d9ad6; --accent-ink: #0f1520; --accent-soft: rgba(109,154,214,.16);
+  --good: #5cc28a; --bad: #e0675c; --warn: #e0a050;
+  --sq-l: #cdc6b4; --sq-d: #6e8295;
+  --coord-l: #6e8295; --coord-d: #e3dccb;
+  --fog-l: #272b32; --fog-d: #23272d; --mist: .7;
+  --last: rgba(232, 172, 64, .45); --sel: rgba(109,154,214,.5);
+  --dot: rgba(18, 22, 30, .4); --ring: rgba(18, 22, 30, .45); --small-b-stroke: #b3ada1;
+  --shadow: 0 1px 2px rgba(0,0,0,.3), 0 6px 24px rgba(0,0,0,.25);
+  --board-shadow: 0 2px 6px rgba(0,0,0,.4), 0 18px 48px rgba(0,0,0,.45);
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="auto"] {
+    --bg: #15171b; --panel: #1c1f24; --card: #23272d; --ink: #e8e5de; --muted: #969ca7; --line: #30353d;
+    --accent: #6d9ad6; --accent-ink: #0f1520; --accent-soft: rgba(109,154,214,.16);
+    --good: #5cc28a; --bad: #e0675c; --warn: #e0a050;
+    --sq-l: #cdc6b4; --sq-d: #6e8295;
+    --coord-l: #6e8295; --coord-d: #e3dccb;
+    --fog-l: #272b32; --fog-d: #23272d; --mist: .7;
+    --last: rgba(232, 172, 64, .45); --sel: rgba(109,154,214,.5);
+    --dot: rgba(18, 22, 30, .4); --ring: rgba(18, 22, 30, .45); --small-b-stroke: #b3ada1;
+    --shadow: 0 1px 2px rgba(0,0,0,.3), 0 6px 24px rgba(0,0,0,.25);
+    --board-shadow: 0 2px 6px rgba(0,0,0,.4), 0 18px 48px rgba(0,0,0,.45);
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  background: var(--bg); color: var(--ink);
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+button, input, select { font: inherit; color: inherit; }
+#app { display: flex; height: 100vh; min-height: 560px; }
+
+/* ---------- stage ---------- */
+#stage { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: center; padding: 18px 28px; position: relative; }
+.play-view { display: flex; flex-direction: column; gap: 10px; }
+.player-bar { display: flex; align-items: center; gap: 10px; height: 38px; }
+.avatar { width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center; font-weight: 650; font-size: 12px; letter-spacing: .02em;
+  background: var(--card); border: 1px solid var(--line); color: var(--muted); flex: none; }
+.avatar .pc { position: static; inset: auto; width: 26px; height: 26px; }
+.pname { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pname small { font-weight: 500; color: var(--muted); margin-left: 6px; }
+.pmat { display: flex; align-items: center; gap: 0; min-height: 22px; }
+.pmat .pc { position: static; inset: auto; width: 20px; height: 20px; margin-right: -5px; }
+.pmat .adv { margin-left: 10px; font-size: 12px; color: var(--muted); font-weight: 600; }
+.spacer { flex: 1; }
+.thinking { display: none; align-items: center; gap: 7px; font-size: 13px; color: var(--muted); }
+.thinking.on { display: flex; }
+.thinking i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); animation: blink 1.2s infinite both; }
+.thinking i:nth-child(2) { animation-delay: .2s; } .thinking i:nth-child(3) { animation-delay: .4s; }
+@keyframes blink { 0%, 80%, 100% { opacity: .2; transform: scale(.8); } 40% { opacity: 1; transform: scale(1); } }
+
+.board-frame { position: relative; border-radius: 6px; box-shadow: var(--board-shadow); }
+.board {
+  --bs: min(calc(100vh - 150px), calc(100vw - var(--panel-w) - 90px));
+  width: var(--bs); height: var(--bs); display: grid; grid-template-columns: repeat(8, 1fr); grid-template-rows: repeat(8, 1fr);
+  border-radius: 6px; overflow: hidden; user-select: none; -webkit-user-select: none; touch-action: none; position: relative;
+}
+.sq { position: relative; background: var(--sq-d); }
+.sq.l { background: var(--sq-l); }
+.sq .cr, .sq .cf { position: absolute; font-size: calc(var(--bs) / 46); font-weight: 650; line-height: 1; pointer-events: none; z-index: 3; }
+.sq .cr { top: 5%; left: 5%; } .sq .cf { bottom: 5%; right: 6%; }
+.sq.l .cr, .sq.l .cf { color: var(--coord-l); } .sq.d .cr, .sq.d .cf { color: var(--coord-d); }
+/* fog: dark squares with one continuous mist texture across the board */
+.sq.fog { background-color: var(--fog-d); }
+.sq.fog.l { background-color: var(--fog-l); }
+.sq.fog::before {
+  content: ""; position: absolute; inset: 0; pointer-events: none; opacity: var(--mist);
+  background-image: url("data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='512' height='512'%3E%3Cfilter id='n' x='0' y='0'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.008' numOctaves='4' seed='11'/%3E%3CfeColorMatrix values='0 0 0 0 0.86  0 0 0 0 0.89  0 0 0 0 0.94  1.25 0 0 0 -0.42'/%3E%3C/filter%3E%3Crect width='512' height='512' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-size: 800% 800%;
+  background-position: calc(var(--fx) * 100% / 7) calc(var(--fy) * 100% / 7);
+}
+.sq.fog .cr, .sq.fog .cf { color: rgba(255,255,255,.28); }
+.sq.last::after, .sq.sel::after, .sq.hover::after { content: ""; position: absolute; inset: 0; pointer-events: none; z-index: 1; }
+.sq.last::after { background: var(--last); }
+.sq.sel::after { background: var(--sel); }
+.sq.hover::after { box-shadow: inset 0 0 0 4px rgba(255,255,255,.75); }
+.sq.dest { cursor: pointer; }
+.sq.dest .mk { position: absolute; z-index: 4; pointer-events: none; left: 50%; top: 50%; width: 30%; height: 30%; margin: -15% 0 0 -15%; border-radius: 50%; background: var(--dot); }
+.sq.dest.cap .mk { width: 92%; height: 92%; margin: -46% 0 0 -46%; background: none; box-shadow: inset 0 0 0 calc(var(--bs) / 110) var(--ring); }
+.sq.dest:hover .mk { background: rgba(59,104,163,.55); }
+.sq.dest.cap:hover .mk { box-shadow: inset 0 0 0 calc(var(--bs) / 110) rgba(59,104,163,.8); background: none; }
+.sq.mine { cursor: grab; }
+.sq.lostmark .lm { position: absolute; z-index: 4; pointer-events: none; inset: 0; box-shadow: inset 0 0 0 3px rgba(var(--heat), .85); }
+.sq.flash .lm { animation: lostflash 1.6s ease-out 1; }
+@keyframes lostflash {
+  0% { background: rgba(214, 56, 44, .85); box-shadow: inset 0 0 0 0 rgba(214,56,44,.9); }
+  35% { background: rgba(214, 56, 44, .55); }
+  100% { background: rgba(214, 56, 44, 0); box-shadow: inset 0 0 0 3px rgba(var(--heat), .85); }
+}
+.sq.wasfog::after { content: ""; position: absolute; inset: 0; pointer-events: none; z-index: 1;
+  background: repeating-linear-gradient(135deg, rgba(40,46,58,.16) 0 5px, transparent 5px 11px); }
+.pc { position: absolute; inset: 4%; width: 92%; height: 92%; z-index: 2; pointer-events: none; overflow: visible;
+  filter: drop-shadow(0 1px 1.2px rgba(0,0,0,.35)); }
+.pc.w { fill: #fbf8f1; stroke: #26252c; color: #26252c; }
+.pc.b { fill: #34313b; stroke: #121116; color: #e9e4d8; }
+.pc.revealed { filter: drop-shadow(0 0 3px rgba(var(--heat), .95)) drop-shadow(0 0 1px rgba(var(--heat), .9)); }
+.sq.dragging .pc { opacity: .3; }
+.ghost { position: fixed; pointer-events: none; z-index: 1000; transform: translate(-50%, -50%); }
+.ghost .pc { position: static; width: 100%; height: 100%; inset: auto; filter: drop-shadow(0 6px 8px rgba(0,0,0,.35)); }
+/* belief assist */
+.heat { position: absolute; inset: 0; z-index: 1; pointer-events: none; background: rgba(var(--heat), calc(var(--p) * .6)); }
+.heat span { position: absolute; right: 5%; top: 5%; font-size: calc(var(--bs) / 52); font-weight: 700; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,.6); }
+.pc.ghostpiece { opacity: var(--gp); filter: none; }
+/* overlays on the board */
+.board-msg { position: absolute; inset: 0; display: grid; place-items: center; z-index: 20; pointer-events: none; }
+.board-msg > div { pointer-events: auto; background: color-mix(in srgb, var(--card) 92%, transparent); border: 1px solid var(--line); border-radius: 14px;
+  padding: 18px 22px; box-shadow: var(--shadow); text-align: center; max-width: 72%; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+.board-msg h3 { margin: 0 0 4px; font-size: 18px; }
+.board-msg p { margin: 0; color: var(--muted); }
+.board-msg .btn-row { justify-content: center; margin-top: 12px; }
+.promo { position: absolute; inset: 0; z-index: 30; display: grid; place-items: center; background: rgba(10,12,16,.35); }
+.promo > div { background: var(--card); border-radius: 14px; padding: 12px 14px 10px; box-shadow: var(--shadow); text-align: center; border: 1px solid var(--line); }
+.promo .opts { display: flex; gap: 6px; margin-top: 6px; }
+.promo button { width: calc(var(--bs) / 8); height: calc(var(--bs) / 8); border-radius: 10px; border: 1px solid var(--line); background: var(--sq-l); cursor: pointer; position: relative; }
+.promo button:hover { outline: 3px solid var(--accent); }
+.promo .pc { inset: 6%; width: 88%; height: 88%; }
+
+/* replay */
+.replay-view { display: none; flex-direction: column; align-items: center; gap: 14px; width: 100%; }
+.replay-view.on { display: flex; }
+.replay-boards { display: flex; gap: 22px; align-items: flex-start; justify-content: center; }
+.replay-boards figure { margin: 0; display: flex; flex-direction: column; gap: 8px; }
+.replay-boards figcaption { font-weight: 650; display: flex; align-items: baseline; gap: 8px; }
+.replay-boards figcaption small { color: var(--muted); font-weight: 500; }
+.board.small { --bs: min(calc((100vw - var(--panel-w) - 120px) / 2), calc(100vh - 210px)); }
+.replay-controls { display: flex; align-items: center; gap: 8px; width: min(100%, 760px); }
+.replay-controls input[type=range] { flex: 1; accent-color: var(--accent); }
+.replay-label { min-width: 210px; text-align: center; font-variant-numeric: tabular-nums; }
+.replay-label b { font-weight: 650; }
+.icon-btn { width: 34px; height: 34px; border-radius: 9px; border: 1px solid var(--line); background: var(--card); cursor: pointer; display: grid; place-items: center; }
+.icon-btn:hover { border-color: var(--accent); }
+.icon-btn svg { width: 16px; height: 16px; fill: currentColor; }
+
+/* ---------- panel ---------- */
+#panel { width: var(--panel-w); flex: none; background: var(--panel); border-left: 1px solid var(--line); overflow-y: auto; display: flex; flex-direction: column; }
+.brand { display: flex; align-items: center; gap: 12px; padding: 16px 18px 12px; }
+.brand .logo { width: 38px; height: 38px; flex: none; }
+.brand h1 { font-size: 17px; margin: 0; letter-spacing: -.01em; }
+.brand .sub { font-size: 12px; color: var(--muted); }
+.brand .spacer { flex: 1; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; margin: 0 14px 12px; padding: 14px; box-shadow: var(--shadow); }
+.card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); margin: 0 0 10px; font-weight: 650; }
+.card h2.toggle-head { cursor: pointer; display: flex; justify-content: space-between; margin: 0; }
+.card.collapsed .card-body { display: none; }
+.card:not(.collapsed) h2.toggle-head { margin-bottom: 10px; }
+.card h2 .chev { transition: transform .15s; }
+.card.collapsed h2 .chev { transform: rotate(-90deg); }
+label.fl { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin: 10px 0 5px; }
+label.fl:first-child { margin-top: 0; }
+select, input[type=text], input[type=number] { width: 100%; border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 7px 9px; outline: none; }
+select:focus, input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.hint { font-size: 12px; color: var(--muted); margin: 6px 0 0; }
+.seg { display: flex; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; background: var(--panel); }
+.seg button { flex: 1; border: 0; background: none; padding: 7px 4px; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 6px; }
+.seg button + button { border-left: 1px solid var(--line); }
+.seg button.on { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.seg button .sw { width: 12px; height: 12px; border-radius: 50%; border: 1.5px solid currentColor; }
+.seg button .sw.w { background: #fbf8f1; } .seg button .sw.b { background: #34313b; } .seg button .sw.r { background: linear-gradient(90deg, #fbf8f1 50%, #34313b 50%); }
+details.adv { margin-top: 10px; border-top: 1px dashed var(--line); padding-top: 8px; }
+details.adv summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); }
+.row3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.row3 label.fl { margin-top: 8px; }
+.chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.chip { font: 11px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px solid var(--line); border-radius: 6px; padding: 2px 5px; background: var(--panel); cursor: pointer; color: var(--muted); }
+.chip:hover { border-color: var(--accent); color: var(--ink); }
+button.primary, button.secondary, button.danger { border-radius: 9px; padding: 8px 12px; cursor: pointer; font-weight: 600; border: 1px solid transparent; }
+button.primary { background: var(--accent); color: var(--accent-ink); width: 100%; margin-top: 12px; }
+button.primary:hover { filter: brightness(1.06); }
+button.secondary { background: var(--panel); border-color: var(--line); }
+button.secondary:hover { border-color: var(--accent); }
+button.danger { background: var(--panel); border-color: var(--line); color: var(--bad); }
+button.danger.confirm { background: var(--bad); color: #fff; }
+button:disabled { opacity: .5; cursor: default; }
+.btn-row { display: flex; gap: 8px; margin-top: 12px; }
+.btn-row > button { flex: 1; }
+.status { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 15px; }
+.status .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+.status.your_turn .dot { background: var(--good); box-shadow: 0 0 0 4px color-mix(in srgb, var(--good) 22%, transparent); }
+.status.thinking .dot { background: var(--accent); animation: pulse 1.1s infinite; }
+.status.over .dot { background: var(--warn); }
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
+.status-sub { font-size: 12px; color: var(--muted); margin-top: 2px; padding-left: 19px; }
+.result { margin-top: 12px; border-radius: 10px; padding: 11px 12px; background: var(--accent-soft); }
+.result.win { background: color-mix(in srgb, var(--good) 16%, transparent); }
+.result.loss { background: color-mix(in srgb, var(--bad) 14%, transparent); }
+.result .r-head { font-size: 18px; font-weight: 700; }
+.result .r-detail { color: var(--muted); }
+.result .r-foot { font-size: 12px; margin-top: 6px; }
+.moves-head { display: flex; align-items: baseline; justify-content: space-between; margin-top: 14px; }
+.moves-head h2 { margin: 0; }
+.moves { position: relative; margin-top: 8px; max-height: 236px; overflow-y: auto; border: 1px solid var(--line); border-radius: 9px; background: var(--panel);
+  display: grid; grid-template-columns: 38px 1fr 1fr; font-variant-numeric: tabular-nums; }
+.moves .n { color: var(--muted); padding: 4px 8px; text-align: right; font-size: 12px; background: color-mix(in srgb, var(--line) 35%, transparent); }
+.moves .m { padding: 4px 9px; font-weight: 550; white-space: nowrap; border-radius: 5px; }
+.moves .m.hidden { color: var(--muted); font-weight: 500; }
+.moves .m.revealed { font-style: italic; color: color-mix(in srgb, var(--ink) 75%, var(--bad)); }
+.moves .m.click { cursor: pointer; } .moves .m.click:hover { background: var(--accent-soft); }
+.moves .m.cur { background: var(--accent); color: var(--accent-ink); font-style: normal; }
+.moves .m .lostp { color: var(--bad); font-size: 12px; margin-left: 5px; font-weight: 700; }
+.pmat .pc.b, .pc.mini.b, .avatar .pc.b { stroke: var(--small-b-stroke); }
+.pc.mini { position: static; inset: auto; width: 15px; height: 15px; vertical-align: -3px; filter: none; }
+.moves .empty { grid-column: 1 / -1; padding: 10px; color: var(--muted); text-align: center; font-size: 12px; }
+.toggle { display: flex; align-items: center; gap: 8px; margin-top: 14px; cursor: pointer; font-weight: 550; }
+.toggle input { width: 16px; height: 16px; accent-color: var(--accent); margin: 0; }
+.tag { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; padding: 1px 6px; border-radius: 5px; background: color-mix(in srgb, var(--warn) 20%, transparent); color: var(--warn); font-weight: 700; }
+.foot { margin-top: auto; padding: 10px 18px 14px; display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--muted); }
+button.link { background: none; border: 0; color: var(--muted); cursor: pointer; padding: 4px 6px; border-radius: 6px; }
+button.link:hover { color: var(--ink); background: var(--accent-soft); }
+.theme-btn { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.theme-btn svg { width: 15px; height: 15px; }
+#toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%) translateY(20px); background: #2a2d33; color: #f2f0eb; padding: 9px 14px; border-radius: 10px;
+  box-shadow: var(--shadow); opacity: 0; transition: all .2s; pointer-events: none; z-index: 2000; max-width: 80vw; }
+#toast.on { opacity: 1; transform: translateX(-50%) translateY(0); }
+#toast.err { background: #9b2f27; }
+.quit-cover { position: fixed; inset: 0; background: var(--bg); display: none; place-items: center; z-index: 5000; text-align: center; }
+.quit-cover.on { display: grid; }
+
+@media (max-width: 860px) {
+  #app { flex-direction: column; height: auto; }
+  #panel { width: auto; border-left: 0; border-top: 1px solid var(--line); }
+  .board { --bs: min(94vw, calc(100vh - 150px)); }
+  .board.small { --bs: min(46vw, calc(100vh - 210px)); }
+  .replay-boards { gap: 10px; }
+}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <!-- Original piece set (simple geometric silhouettes). Fill/outline come from
+       the CSS of the <svg class="pc w|b">, details use currentColor. -->
+  <defs>
+    <path id="pc-base" d="M22 79H78Q82 79 82 83V88H18V83Q18 79 22 79Z"/>
+    <symbol id="pc-P" viewBox="0 0 100 100"><g stroke-width="3.2" stroke-linejoin="round">
+      <path d="M40 51H60C60 62 66 70 71 79H29C34 70 40 62 40 51Z"/>
+      <path d="M37 46Q50 40 63 46L61 52H39Z"/>
+      <circle cx="50" cy="30" r="12.5"/>
+      <use href="#pc-base"/></g></symbol>
+    <symbol id="pc-R" viewBox="0 0 100 100"><g stroke-width="3.2" stroke-linejoin="round">
+      <path d="M34 41H66L68 72H32Z"/>
+      <path d="M27 18H38V25H45V18H55V25H62V18H73V35L67 41H33L27 35Z"/>
+      <path d="M28 71H72L76 79H24Z"/>
+      <use href="#pc-base"/></g></symbol>
+    <symbol id="pc-N" viewBox="0 0 100 100"><g stroke-width="3.2" stroke-linejoin="round">
+      <path d="M32 79C30 67 36 59 46 52C39 54 32 57 26 58C19 59 15 54 17 48C19 42 27 36 32 30C34 23 37 17 41 11L47 19C63 19 77 33 76 54C75 64 71 71 71 79Z"/>
+      <circle cx="38" cy="31" r="2.8" fill="currentColor" stroke="none"/>
+      <path d="M22 50.5L25.5 49.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>
+      <path d="M52 24C61 29 67 39 67 50" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" opacity=".55"/>
+      <use href="#pc-base"/></g></symbol>
+    <symbol id="pc-B" viewBox="0 0 100 100"><g stroke-width="3.2" stroke-linejoin="round">
+      <path d="M39 68H61C62 73 67 76 72 79H28C33 76 38 73 39 68Z"/>
+      <path d="M37 61H63L61 69H39Z"/>
+      <path d="M50 20C63 29 69 41 65 52C63 58 58 61 50 61C42 61 37 58 35 52C31 41 37 29 50 20Z"/>
+      <circle cx="50" cy="14" r="5.2"/>
+      <path d="M55 31L46 45" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round"/>
+      <use href="#pc-base"/></g></symbol>
+    <symbol id="pc-Q" viewBox="0 0 100 100"><g stroke-width="3.2" stroke-linejoin="round">
+      <circle cx="16" cy="31" r="5.2"/><circle cx="33" cy="21" r="5.2"/><circle cx="50" cy="16" r="5.2"/><circle cx="67" cy="21" r="5.2"/><circle cx="84" cy="31" r="5.2"/>
+      <path d="M18 34L31 63H69L82 34L65 50L67 25L56 47L50 20L44 47L33 25L35 50Z"/>
+      <path d="M31 63H69L67 71H33Z"/>
+      <path d="M33 71H67L73 79H27Z"/>
+      <use href="#pc-base"/></g></symbol>
+    <symbol id="pc-K" viewBox="0 0 100 100"><g stroke-width="3.2" stroke-linejoin="round">
+      <path d="M46.5 5H53.5V11H59.5V18H53.5V26H46.5V18H40.5V11H46.5Z"/>
+      <path d="M50 31C56 24 72 25 75 36C78 47 70 55 67 64H33C30 55 22 47 25 36C28 25 44 24 50 31Z"/>
+      <path d="M50 32V62" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" opacity=".6"/>
+      <path d="M33 64H67L66 71H34Z"/>
+      <path d="M34 71H66L73 79H27Z"/>
+      <use href="#pc-base"/></g></symbol>
+    <symbol id="ic-first" viewBox="0 0 16 16"><path d="M3 2h2v12H3zM14 2v12L6 8z"/></symbol>
+    <symbol id="ic-prev" viewBox="0 0 16 16"><path d="M12 2v12L4 8z"/></symbol>
+    <symbol id="ic-next" viewBox="0 0 16 16"><path d="M4 2v12l8-6z"/></symbol>
+    <symbol id="ic-last" viewBox="0 0 16 16"><path d="M11 2h2v12h-2zM2 2v12l8-6z"/></symbol>
+  </defs>
+</svg>
+
+<div id="app">
+  <main id="stage">
+    <div class="play-view" id="play-view">
+      <div class="player-bar">
+        <div class="avatar" id="opp-avatar">?</div>
+        <div class="pname" id="opp-name">Opponent</div>
+        <div class="pmat" id="opp-mat" title="Your pieces the opponent captured"></div>
+        <div class="spacer"></div>
+        <div class="thinking" id="thinking"><i></i><i></i><i></i><span>thinking</span></div>
+      </div>
+      <div class="board-frame" id="board-frame">
+        <div class="board" id="board"></div>
+        <div class="board-msg" id="board-msg"></div>
+      </div>
+      <div class="player-bar">
+        <div class="avatar" id="you-avatar">You</div>
+        <div class="pname" id="you-name">You</div>
+        <div class="pmat" id="you-mat" title="Enemy pieces you captured"></div>
+      </div>
+    </div>
+    <div class="replay-view" id="replay-view">
+      <div class="replay-boards">
+        <figure><figcaption>What really happened <small>true board</small></figcaption><div class="board-frame"><div class="board small" id="rb-true"></div></div></figure>
+        <figure><figcaption>What you saw <small id="rb-view-cap">your view</small></figcaption><div class="board-frame"><div class="board small" id="rb-view"></div></div></figure>
+      </div>
+      <div class="replay-controls">
+        <button class="icon-btn" id="rp-first" title="Start (Home)"><svg><use href="#ic-first"/></svg></button>
+        <button class="icon-btn" id="rp-prev" title="Previous ply (←)"><svg><use href="#ic-prev"/></svg></button>
+        <input type="range" id="rp-slider" min="0" max="0" value="0" aria-label="Ply">
+        <button class="icon-btn" id="rp-next" title="Next ply (→)"><svg><use href="#ic-next"/></svg></button>
+        <button class="icon-btn" id="rp-last" title="End (End)"><svg><use href="#ic-last"/></svg></button>
+      </div>
+      <div class="replay-label" id="rp-label"></div>
+      <button class="secondary" id="rp-close">Back to the final position</button>
+    </div>
+  </main>
+
+  <aside id="panel">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#2a3140"/><path d="M0 40h64v24H0z" fill="#596273" opacity=".55"/><path d="M29 10h6v5h5v6h-5v6h-6v-6h-5v-6h5zM20 50h24l2-6c3-6 5-10 5-14 0-5-5-8-10-6-4 2-6 3-9 3s-5-1-9-3c-5-2-10 1-10 6 0 4 2 8 5 14z" fill="#f3efe6"/></svg>
+      <div><h1>Fog of War Chess</h1><div class="sub">Capture the king · no check</div></div>
+      <div class="spacer"></div>
+      <button class="link theme-btn" id="theme-btn" title="Theme: auto / light / dark"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 1.8a6.2 6.2 0 0 1 0 12.4z" fill="currentColor"/></svg><span id="theme-name">Auto</span></button>
+    </div>
+
+    <section class="card" id="setup">
+      <h2 class="toggle-head" id="setup-head"><span>New game</span><span class="chev">▾</span></h2>
+      <div class="card-body">
+        <label class="fl" for="opp-select">Opponent</label>
+        <select id="opp-select"></select>
+        <p class="hint" id="opp-desc"></p>
+        <label class="fl">Play as</label>
+        <div class="seg" id="color-seg">
+          <button data-color="white"><span class="sw w"></span>White</button>
+          <button data-color="random"><span class="sw r"></span>Random</button>
+          <button data-color="black"><span class="sw b"></span>Black</button>
+        </div>
+        <details class="adv" id="adv">
+          <summary>Strength &amp; parameters</summary>
+          <div id="adv-engine">
+            <label class="fl" for="engine-params">Engine parameters</label>
+            <input type="text" id="engine-params" placeholder="key=value,key=value" spellcheck="false" autocomplete="off">
+            <div class="chips" id="param-chips"></div>
+            <div class="row3">
+              <div><label class="fl" for="lim-nodes">Nodes</label><input type="number" id="lim-nodes" min="1" placeholder="auto"></div>
+              <div><label class="fl" for="lim-depth">Depth</label><input type="number" id="lim-depth" min="1" max="64" placeholder="auto"></div>
+              <div><label class="fl" for="lim-time">Time/move ms</label><input type="number" id="lim-time" min="1" placeholder="auto"></div>
+            </div>
+            <p class="hint">Limits are used by searching engines; heuristic engines ignore them.</p>
+          </div>
+          <div id="adv-nn" hidden>
+            <label class="fl" for="nn-temp">Temperature</label>
+            <input type="number" id="nn-temp" min="0" max="10" step="0.1" value="0">
+            <p class="hint">0 always plays the network's favourite move; higher values play more varied (weaker) moves.</p>
+          </div>
+        </details>
+        <button class="primary" id="start-btn">Start game</button>
+      </div>
+    </section>
+
+    <section class="card" id="game-card">
+      <div class="status" id="status"><span class="dot"></span><span id="status-text">No game yet</span></div>
+      <div class="status-sub" id="status-sub">Choose an opponent and press Start game.</div>
+      <div class="result" id="result" hidden>
+        <div class="r-head" id="r-head"></div>
+        <div class="r-detail" id="r-detail"></div>
+        <div class="r-foot" id="r-foot">The fog has lifted: the board shows the true final position.</div>
+      </div>
+      <div class="moves-head"><h2>Moves</h2><span class="hint" id="moves-hint">opponent moves stay hidden: ?</span></div>
+      <div class="moves" id="moves"><div class="empty">No moves yet</div></div>
+      <div class="btn-row">
+        <button class="danger" id="resign-btn" disabled>Resign</button>
+        <button class="secondary" id="replay-btn" hidden>Replay game</button>
+      </div>
+      <label class="toggle" title="Assist: shades each fogged square by the probability that an enemy piece is there, computed only from what you have seen">
+        <input type="checkbox" id="belief-toggle"><span>Show my belief</span><span class="tag">assist</span>
+      </label>
+      <p class="hint" id="belief-info">Off by default. Uses only your own observations.</p>
+    </section>
+
+    <div class="foot"><span id="foot-info"></span><button class="link" id="quit-btn">Quit</button></div>
+  </aside>
+</div>
+<div id="toast"></div>
+<div class="quit-cover" id="quit-cover"><div><h2>Fog of War Chess has stopped.</h2><p>You can close this window.</p></div></div>
+
+<script>
+"use strict";
+(() => {
+const TOKEN = new URLSearchParams(location.search).get("token") || "";
+const FILES = "abcdefgh";
+const VALUE = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+const ORDER = { q: 0, r: 1, b: 2, n: 3, p: 4, k: 5 };
+const $ = (id) => document.getElementById(id);
+const S = {
+  catalog: null, prefs: {}, state: null, color: "white",
+  sel: null, drag: null, promo: null, busy: false,
+  flashedPly: -1, replay: null, rpIdx: 0, replayOn: false,
+  belief: null, beliefSeq: 0, beliefPly: -1, beliefOn: false,
+  confirmTimer: null,
+};
+
+// ---------- helpers ----------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const isWhite = (letter) => letter === letter.toUpperCase();
+const cap = (s) => s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
+function pieceSVG(letter, extra = "", style = "") {
+  return `<svg class="pc ${isWhite(letter) ? "w" : "b"} ${extra}" viewBox="0 0 100 100"${style ? ` style="${style}"` : ""}><use href="#pc-${letter.toUpperCase()}"/></svg>`;
+}
+async function api(path, body) {
+  const opt = { headers: { "X-Fogchess-Token": TOKEN } };
+  if (body !== undefined) { opt.method = "POST"; opt.headers["Content-Type"] = "application/json"; opt.body = JSON.stringify(body); }
+  const r = await fetch(path, opt);
+  let data = null;
+  try { data = await r.json(); } catch (e) { data = { error: r.statusText }; }
+  if (!r.ok) { const err = new Error((data && data.error) || r.statusText); err.status = r.status; throw err; }
+  return data;
+}
+let toastTimer = null;
+function toast(msg, err = false) {
+  const t = $("toast"); t.textContent = msg; t.className = "on" + (err ? " err" : "");
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.className = err ? "err" : ""; }, err ? 4200 : 2400);
+}
+
+// ---------- board rendering ----------
+// o: {flip, pieces{sq:letter}, fog:Set|null, last:[a,b], sel, dests:Map(sq->capture), mine:Set,
+//     lost:Set, flash:Set, wasfog:Set, revealed:Set, heat:{sq:{p,piece,piece_p}}, coords}
+function boardHTML(o) {
+  let h = "";
+  for (let row = 0; row < 8; row++) {
+    for (let col = 0; col < 8; col++) {
+      const file = o.flip ? 7 - col : col, rank = o.flip ? row : 7 - row;
+      const sq = FILES[file] + (rank + 1);
+      const light = (file + rank) % 2 === 1;
+      const fog = o.fog && o.fog.has(sq);
+      const cls = ["sq", light ? "l" : "d"];
+      if (fog) cls.push("fog");
+      if (o.last && o.last.includes(sq)) cls.push("last");
+      if (o.sel === sq) cls.push("sel");
+      if (o.dests && o.dests.has(sq)) { cls.push("dest"); if (o.dests.get(sq)) cls.push("cap"); }
+      if (o.mine && o.mine.has(sq)) cls.push("mine");
+      if (o.lost && o.lost.has(sq)) cls.push("lostmark");
+      if (o.flash && o.flash.has(sq)) cls.push("flash");
+      if (o.wasfog && o.wasfog.has(sq)) cls.push("wasfog");
+      h += `<div class="${cls.join(" ")}" data-sq="${sq}" style="--fx:${col};--fy:${row}">`;
+      if (o.coords !== false) {
+        if (col === 0) h += `<span class="cr">${rank + 1}</span>`;
+        if (row === 7) h += `<span class="cf">${FILES[file]}</span>`;
+      }
+      const heat = fog && o.heat && o.heat[sq];
+      if (heat && heat.p >= 0.005) {
+        h += `<div class="heat" style="--p:${heat.p.toFixed(3)}">${heat.p >= 0.05 ? `<span>${Math.round(heat.p * 100)}%</span>` : ""}</div>`;
+        if (heat.piece_p >= 0.25) h += pieceSVG(heat.piece, "ghostpiece", `--gp:${(0.15 + 0.5 * heat.piece_p).toFixed(2)}`);
+      }
+      const p = o.pieces[sq];
+      if (p) h += pieceSVG(p, o.revealed && o.revealed.has(sq) ? "revealed" : "");
+      if (o.dests && o.dests.has(sq)) h += `<span class="mk"></span>`;
+      if (o.lost && o.lost.has(sq)) h += `<span class="lm"></span>`;
+      h += `</div>`;
+    }
+  }
+  return h;
+}
+function allSquares() { const a = []; for (let r = 1; r <= 8; r++) for (const f of FILES) a.push(f + r); return a; }
+const ALL = allSquares();
+function fogOf(visible) { const v = new Set(visible); return new Set(ALL.filter((s) => !v.has(s))); }
+
+function legalFrom(from) {
+  const st = S.state; const m = new Map();
+  if (!st || st.status !== "your_turn") return m;
+  for (const u of st.view.legal_moves) {
+    if (u.slice(0, 2) !== from) continue;
+    const to = u.slice(2, 4);
+    const capt = !!st.view.enemy[to] || (st.view.own[from].toLowerCase() === "p" && from[0] !== to[0]);
+    m.set(to, capt);
+  }
+  return m;
+}
+
+function renderBoard() {
+  const st = S.state, b = $("board");
+  const flip = (st ? st.you : S.color) === "black";
+  if (!st || !st.session) { renderIdleBoard(flip); return; }
+  const o = { flip, pieces: {}, coords: true };
+  if (st.status === "over" && st.reveal) {
+    o.pieces = st.reveal.board;
+    o.wasfog = fogOf(st.view.visible);
+    o.revealed = new Set(st.reveal.hidden);
+    const mv = st.reveal.moves; if (mv.length) { const u = mv[mv.length - 1].uci; o.last = [u.slice(0, 2), u.slice(2, 4)]; }
+  } else {
+    Object.assign(o.pieces, st.view.enemy, st.view.own);
+    o.fog = fogOf(st.view.visible);
+    if (st.last_own_move) o.last = [st.last_own_move.slice(0, 2), st.last_own_move.slice(2, 4)];
+    o.lost = new Set(st.just_lost);
+    const lostPly = lastLostPly(st);
+    if (lostPly > S.flashedPly) { o.flash = new Set(st.just_lost); S.flashedPly = lostPly; }
+    if (st.status === "your_turn") {
+      o.mine = new Set(Object.keys(st.view.own).filter((sq) => st.view.legal_moves.some((u) => u.startsWith(sq))));
+      if (S.sel) { o.sel = S.sel; o.dests = legalFrom(S.sel); }
+    }
+    if (S.beliefOn && S.belief && S.belief.ply === st.ply && S.belief.session === st.session) o.heat = S.belief.squares;
+  }
+  b.innerHTML = boardHTML(o);
+  renderBoardMsg();
+}
+function lastLostPly(st) {
+  const m = st.moves; if (!m.length) return -1;
+  const e = m[m.length - 1];
+  return e.by === "opponent" && e.lost ? e.ply : -1;
+}
+function renderIdleBoard(flip) {
+  // Decorative preview of the start position as the chosen colour sees it.
+  const pieces = {}, back = "RNBQKBNR";
+  const mine = flip ? "black" : "white";
+  for (let i = 0; i < 8; i++) {
+    if (mine === "white") { pieces[FILES[i] + "1"] = back[i]; pieces[FILES[i] + "2"] = "P"; }
+    else { pieces[FILES[i] + "8"] = back[i].toLowerCase(); pieces[FILES[i] + "7"] = "p"; }
+  }
+  const vis = ALL.filter((s) => mine === "white" ? +s[1] <= 4 : +s[1] >= 5);
+  $("board").innerHTML = boardHTML({ flip, pieces, fog: fogOf(vis), coords: true });
+  renderBoardMsg();
+}
+function renderBoardMsg() {
+  const st = S.state, m = $("board-msg");
+  if (S.promo) {
+    const white = S.state.you === "white";
+    m.innerHTML = `<div class="promo"><div><b>Promote to</b><div class="opts">${["q", "r", "b", "n"].map((k) =>
+      `<button data-promo="${k}" title="${({ q: "Queen", r: "Rook", b: "Bishop", n: "Knight" })[k]}">${pieceSVG(white ? k.toUpperCase() : k)}</button>`).join("")}</div>
+      <button class="link" data-promo="" style="margin-top:6px">Cancel</button></div></div>`;
+    m.style.pointerEvents = "auto";
+    return;
+  }
+  m.style.pointerEvents = "";
+  if (!st || !st.session) {
+    m.innerHTML = `<div><h3>Ready when you are</h3><p>Pick an opponent and a colour, then press <b>Start game</b>.<br>You only see the squares your pieces can move to.</p></div>`;
+  } else {
+    m.innerHTML = "";
+  }
+}
+
+// ---------- panel rendering ----------
+function renderPanel() {
+  const st = S.state;
+  const active = st && st.session && st.status !== "over";
+  $("setup").classList.toggle("collapsed", !!active && !S.setupOpen);
+  if (!$("start-btn").classList.contains("confirm")) $("start-btn").textContent = active ? "Abandon this game and start a new one" : "Start game";
+  const status = $("status"), text = $("status-text"), sub = $("status-sub");
+  status.className = "status " + (st && st.session ? st.status : "");
+  if (!st || !st.session) {
+    text.textContent = "No game yet"; sub.textContent = "Choose an opponent and press Start game.";
+  } else if (st.status === "your_turn") {
+    text.textContent = "Your move"; sub.textContent = `Move ${Math.floor(st.ply / 2) + 1} · you play ${st.you}`;
+  } else if (st.status === "thinking") {
+    text.textContent = "Opponent is thinking…"; sub.textContent = `Move ${Math.floor(st.ply / 2) + 1} · you play ${st.you}`;
+  } else {
+    text.textContent = "Game over"; sub.textContent = `${st.result.result} · ${Math.ceil(st.ply / 2)} moves`;
+  }
+  $("thinking").classList.toggle("on", !!(st && st.status === "thinking"));
+  // result
+  const res = $("result");
+  if (st && st.result) {
+    res.hidden = false; res.className = "result " + st.result.outcome;
+    $("r-head").textContent = st.result.text; $("r-detail").textContent = st.result.detail;
+  } else res.hidden = true;
+  $("resign-btn").disabled = !active;
+  $("replay-btn").hidden = !(st && st.status === "over");
+  $("moves-hint").textContent = st && st.status === "over" ? "all moves revealed" : "opponent moves stay hidden: ?";
+  renderMoves();
+  renderBars();
+  $("belief-toggle").checked = S.beliefOn;
+  $("belief-toggle").disabled = !(S.catalog && S.catalog.belief_available);
+}
+function renderMoves() {
+  const st = S.state, box = $("moves");
+  if (!st || !st.session || !st.moves.length) { box.innerHTML = `<div class="empty">No moves yet</div>`; return; }
+  const over = st.status === "over" && st.reveal;
+  const list = over ? st.reveal.moves : st.moves;
+  const cur = S.replayOn ? S.rpIdx - 1 : -1;
+  let h = "";
+  for (let i = 0; i < list.length; i += 2) {
+    h += `<div class="n">${i / 2 + 1}.</div>`;
+    for (const j of [i, i + 1]) {
+      const e = list[j];
+      if (!e) { h += `<div></div>`; continue; }
+      const cls = ["m"];
+      let label;
+      if (over) {
+        label = esc(e.san);
+        if (e.by === "opponent") cls.push("revealed");
+        if (S.replay) cls.push("click");
+        if (j === cur) cls.push("cur");
+      } else if (e.by === "you") {
+        label = esc(e.san);
+      } else {
+        cls.push("hidden"); label = "?";
+        if (e.lost) label += `<span class="lostp" title="you lost a piece on this move">−${e.lost.map((x) => pieceSVG(x.piece, "mini")).join("")}</span>`;
+      }
+      h += `<div class="${cls.join(" ")}" data-ply="${j + 1}">${label}</div>`;
+    }
+  }
+  box.innerHTML = h;
+  // Scroll the list itself (not the page) to the current / last move.
+  const last = box.querySelector(".m.cur") || box.lastElementChild;
+  if (last) {
+    const top = last.offsetTop, bottom = top + last.offsetHeight; // .moves is the offsetParent
+    if (top < box.scrollTop) box.scrollTop = top - 4;
+    else if (bottom > box.scrollTop + box.clientHeight) box.scrollTop = bottom - box.clientHeight + 4;
+  }
+}
+function matHTML(letters, adv) {
+  const s = [...letters].sort((a, b) => ORDER[a.toLowerCase()] - ORDER[b.toLowerCase()]);
+  return s.map((l) => pieceSVG(l)).join("") + (adv > 0 ? `<span class="adv">+${adv}</span>` : "");
+}
+function renderBars() {
+  const st = S.state;
+  const you = st && st.session ? st.you : S.color === "black" ? "black" : "white";
+  const opp = st && st.session ? st.opponent : null;
+  $("you-name").innerHTML = `You <small>${you === "white" ? "White" : "Black"}</small>`;
+  $("you-avatar").innerHTML = pieceSVG(you === "white" ? "K" : "k");
+  $("opp-avatar").innerHTML = pieceSVG(you === "white" ? "k" : "K");
+  $("opp-name").innerHTML = opp ? `${esc(opponentTitle(opp))} <small>${you === "white" ? "Black" : "White"}</small>` : `Opponent <small>${you === "white" ? "Black" : "White"}</small>`;
+  if (st && st.session) {
+    const gain = st.captured.reduce((a, l) => a + VALUE[l.toLowerCase()], 0), loss = st.lost.reduce((a, l) => a + VALUE[l.toLowerCase()], 0);
+    $("you-mat").innerHTML = matHTML(st.captured, gain - loss);
+    $("opp-mat").innerHTML = matHTML(st.lost, loss - gain);
+  } else { $("you-mat").innerHTML = ""; $("opp-mat").innerHTML = ""; }
+}
+function opponentTitle(o) {
+  if (o.kind === "engine") {
+    const e = S.catalog && S.catalog.engines.find((x) => x.name === o.name);
+    return cap(o.label) + (e && e.id ? ` (${e.id})` : "");
+  }
+  if (o.kind === "nn") return `${o.label} (network)`;
+  return o.label || "Opponent";
+}
+function render() {
+  if (S.replayOn) renderReplay(); else renderBoard();
+  renderPanel();
+}
+
+// ---------- state ----------
+function applyState(st) {
+  const prev = S.state;
+  if (prev && st.session === prev.session && st.version <= prev.version) return;
+  if (!prev || st.session !== prev.session) {
+    S.sel = null; S.promo = null; S.flashedPly = -1; S.replay = null; S.replayOn = false; S.belief = null; S.beliefPly = -1; S.setupOpen = false;
+    showReplay(false);
+  }
+  if (st.status !== "your_turn") { S.sel = null; S.promo = null; }
+  S.state = st;
+  render();
+  if (S.beliefOn) refreshBelief();
+}
+async function pollLoop() {
+  for (;;) {
+    const st = S.state;
+    if (!st || !st.session || st.status === "over") { await sleep(800); continue; }
+    try {
+      const next = await api(`/api/state?session=${encodeURIComponent(st.session)}&since=${st.version}`);
+      if (next.session) applyState(next);
+    } catch (e) {
+      if (S.quit) return;
+      await sleep(1500);
+    }
+  }
+}
+
+// ---------- moving ----------
+function canMove() { return S.state && S.state.status === "your_turn" && !S.busy && !S.promo && !S.replayOn; }
+function select(sq) { S.sel = sq; renderBoard(); }
+function deselect() { if (S.sel) { S.sel = null; renderBoard(); } }
+function attempt(from, to) {
+  const opts = S.state.view.legal_moves.filter((u) => u.startsWith(from + to));
+  if (!opts.length) return;
+  if (opts.length > 1) { S.promo = { from, to, opts }; renderBoardMsg(); return; }
+  sendMove(opts[0]);
+}
+async function sendMove(uci) {
+  S.busy = true; S.sel = null; S.promo = null;
+  try { applyState(await api("/api/move", { session: S.state.session, uci })); }
+  catch (e) { toast(e.message, true); renderBoard(); renderBoardMsg(); }
+  finally { S.busy = false; }
+}
+function squareAt(x, y) { const el = document.elementFromPoint(x, y); const s = el && el.closest("#board .sq"); return s ? s.dataset.sq : null; }
+function setupBoardInput() {
+  const b = $("board");
+  b.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || !canMove()) return;
+    const el = e.target.closest(".sq"); if (!el) return;
+    const sq = el.dataset.sq, st = S.state;
+    if (S.sel && S.sel !== sq && legalFrom(S.sel).has(sq)) { e.preventDefault(); attempt(S.sel, sq); return; }
+    if (st.view.own[sq]) {
+      e.preventDefault();
+      const wasSel = S.sel === sq;
+      select(sq);
+      S.drag = { from: sq, x: e.clientX, y: e.clientY, id: e.pointerId, moved: false, wasSel, ghost: null, hover: null };
+      try { b.setPointerCapture(e.pointerId); } catch (_) {}
+      return;
+    }
+    deselect();
+  });
+  b.addEventListener("pointermove", (e) => {
+    const d = S.drag; if (!d || e.pointerId !== d.id) return;
+    if (!d.moved) {
+      if (Math.hypot(e.clientX - d.x, e.clientY - d.y) < 5) return;
+      d.moved = true;
+      const size = b.getBoundingClientRect().width / 8;
+      const g = document.createElement("div"); g.className = "ghost"; g.style.width = g.style.height = size + "px";
+      g.innerHTML = pieceSVG(S.state.view.own[d.from]); document.body.appendChild(g); d.ghost = g;
+      const src = b.querySelector(`.sq[data-sq="${d.from}"]`); if (src) src.classList.add("dragging");
+    }
+    d.ghost.style.left = e.clientX + "px"; d.ghost.style.top = e.clientY + "px";
+    const t = squareAt(e.clientX, e.clientY);
+    if (t !== d.hover) {
+      b.querySelectorAll(".sq.hover").forEach((x) => x.classList.remove("hover"));
+      if (t && legalFrom(d.from).has(t)) { const el = b.querySelector(`.sq[data-sq="${t}"]`); if (el) el.classList.add("hover"); }
+      d.hover = t;
+    }
+  });
+  const end = (e, cancel) => {
+    const d = S.drag; if (!d || e.pointerId !== d.id) return;
+    S.drag = null;
+    if (d.ghost) d.ghost.remove();
+    if (d.moved) {
+      const t = cancel ? null : squareAt(e.clientX, e.clientY);
+      if (t && t !== d.from && legalFrom(d.from).has(t)) attempt(d.from, t); else renderBoard();
+    } else if (d.wasSel) deselect();
+  };
+  b.addEventListener("pointerup", (e) => end(e, false));
+  b.addEventListener("pointercancel", (e) => end(e, true));
+  $("board-msg").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-promo]"); if (!btn || !S.promo) return;
+    const k = btn.dataset.promo, p = S.promo;
+    S.promo = null;
+    if (!k) { renderBoardMsg(); renderBoard(); return; }
+    const uci = p.opts.find((u) => u.endsWith(k)); if (uci) sendMove(uci);
+  });
+}
+
+// ---------- replay ----------
+function showReplay(on) {
+  S.replayOn = on;
+  $("play-view").style.display = on ? "none" : "";
+  $("replay-view").classList.toggle("on", on);
+}
+async function openReplay() {
+  const st = S.state; if (!st || st.status !== "over") return;
+  try {
+    if (!S.replay || S.replay.session !== st.session) S.replay = await api(`/api/replay?session=${encodeURIComponent(st.session)}`);
+    S.rpIdx = S.replay.plies.length - 1;
+    $("rp-slider").max = S.replay.plies.length - 1;
+    showReplay(true); render();
+  } catch (e) { toast(e.message, true); }
+}
+function rpGo(i) {
+  if (!S.replay) return;
+  S.rpIdx = Math.max(0, Math.min(S.replay.plies.length - 1, i));
+  renderReplay(); renderMoves();
+}
+function renderReplay() {
+  const R = S.replay; if (!R) return;
+  const p = R.plies[S.rpIdx], flip = R.you === "black";
+  const last = p.move ? [p.move.uci.slice(0, 2), p.move.uci.slice(2, 4)] : null;
+  $("rb-true").innerHTML = boardHTML({ flip, pieces: p.board, last, wasfog: fogOf(p.view.visible), coords: true });
+  const pieces = Object.assign({}, p.view.enemy, p.view.own);
+  let lost = null;
+  if (p.move && p.move.by === "opponent" && S.rpIdx > 0) {
+    const before = R.plies[S.rpIdx - 1].view.own;
+    lost = new Set(Object.keys(before).filter((sq) => p.view.own[sq] !== before[sq]));
+  }
+  $("rb-view").innerHTML = boardHTML({ flip, pieces, fog: fogOf(p.view.visible), last: p.move && p.move.by === "you" ? last : null, lost, coords: true });
+  $("rp-slider").value = S.rpIdx;
+  const n = R.plies.length - 1;
+  let label;
+  if (!p.move) label = `<b>Start position</b> · ply 0 / ${n}`;
+  else {
+    const num = Math.floor((p.ply - 1) / 2) + 1, dots = (p.ply - 1) % 2 === 0 ? "." : "…";
+    label = `<b>${num}${dots} ${esc(p.move.san)}</b> ${p.move.by === "you" ? "(you)" : "(opponent)"} · ply ${p.ply} / ${n}`;
+  }
+  $("rp-label").innerHTML = label;
+  $("rb-view-cap").textContent = p.move && p.move.by === "opponent" ? "after the opponent's hidden move" : "your view";
+}
+
+// ---------- belief assist ----------
+async function refreshBelief() {
+  const st = S.state;
+  if (!S.beliefOn || !st || !st.session || st.status === "over") { $("belief-info").textContent = S.beliefOn ? "" : "Off by default. Uses only your own observations."; return; }
+  if (S.belief && S.belief.session === st.session && S.belief.ply === st.ply) return;
+  const seq = ++S.beliefSeq;
+  $("belief-info").textContent = "Computing your belief…";
+  try {
+    const b = await api(`/api/belief?session=${encodeURIComponent(st.session)}`);
+    if (seq !== S.beliefSeq) return;
+    S.belief = b;
+    $("belief-info").textContent = `P(enemy piece) on each fogged square, from ${b.positions.toLocaleString()} position${b.positions === 1 ? "" : "s"} consistent with what you saw (${b.status}).`;
+    if (!S.replayOn) renderBoard();
+  } catch (e) {
+    if (seq === S.beliefSeq) $("belief-info").textContent = e.status === 409 ? "" : "Belief unavailable: " + e.message;
+  }
+}
+
+// ---------- setup ----------
+function selectedChoice() {
+  const v = $("opp-select").value || "";
+  const [kind, ...rest] = v.split(":"); const id = rest.join(":");
+  return { kind, id };
+}
+function fillCatalog() {
+  const c = S.catalog, sel = $("opp-select");
+  let h = `<optgroup label="Engines">`;
+  for (const e of c.engines) h += `<option value="engine:${esc(e.name)}">${esc(cap(e.name))}${e.id ? ` · ${esc(e.id)}` : ""}</option>`;
+  h += `</optgroup><optgroup label="Neural networks">`;
+  if (!c.torch) h += `<option disabled>Install PyTorch to play networks</option>`;
+  else if (!c.networks.length) h += `<option disabled>No networks found</option>`;
+  for (const n of c.networks) h += `<option value="nn:${esc(n.id)}">${esc(n.name)}</option>`;
+  h += `</optgroup>`;
+  sel.innerHTML = h;
+  const p = S.prefs;
+  if (p.opponent && [...sel.options].some((o) => o.value === p.opponent && !o.disabled)) sel.value = p.opponent;
+  else { const g = [...sel.options].find((o) => o.value === "engine:guardian"); if (g) sel.value = g.value; }
+  if (p.engine_params) $("engine-params").value = p.engine_params;
+  for (const [k, id] of [["nodes", "lim-nodes"], ["depth", "lim-depth"], ["time_ms", "lim-time"], ["temperature", "nn-temp"]]) if (p[k] != null && p[k] !== "") $(id).value = p[k];
+  setColor(p.color || "white");
+  $("foot-info").textContent = `fogchess ${c.version}`;
+  updateOpponentInfo(false);
+}
+function updateOpponentInfo(clearParams = true) {
+  const { kind, id } = selectedChoice(), c = S.catalog;
+  $("adv-engine").hidden = kind !== "engine"; $("adv-nn").hidden = kind !== "nn";
+  let desc = "";
+  if (kind === "engine") {
+    const e = c.engines.find((x) => x.name === id);
+    desc = e ? (e.id ? `${e.id} — ` : "") + e.summary : "";
+    $("param-chips").innerHTML = e && e.params.length ? e.params.map((p) => `<span class="chip" data-k="${esc(p.key)}" data-d="${esc(p.default)}" title="${esc(p.help)}">${esc(p.key)}=${esc(p.default)}</span>`).join("") : `<span class="hint">no parameters</span>`;
+    if (clearParams) $("engine-params").value = "";
+  } else if (kind === "nn") {
+    const n = c.networks.find((x) => x.id === id);
+    desc = n ? `${n.summary}${n.source === "checkout" ? " · from this checkout" : ""}` : "";
+  }
+  $("opp-desc").textContent = desc;
+  $("foot-info").title = c.models_dir ? `Models folder: ${c.models_dir}` : "";
+}
+function setColor(c) {
+  S.color = c;
+  for (const b of $("color-seg").querySelectorAll("button")) b.classList.toggle("on", b.dataset.color === c);
+  if (!S.state || !S.state.session) { renderBoard(); renderBars(); }
+}
+async function startGame() {
+  const btn = $("start-btn");
+  const active = S.state && S.state.session && S.state.status !== "over";
+  if (active && !btn.classList.contains("confirm")) {
+    btn.classList.add("confirm"); btn.textContent = "Click again to abandon the current game";
+    clearTimeout(S.confirmTimer); S.confirmTimer = setTimeout(() => { btn.classList.remove("confirm"); renderPanel(); }, 3500);
+    return;
+  }
+  btn.classList.remove("confirm");
+  const { kind, id } = selectedChoice();
+  const prefs = { opponent: $("opp-select").value, color: S.color, engine_params: $("engine-params").value.trim(),
+    nodes: $("lim-nodes").value, depth: $("lim-depth").value, time_ms: $("lim-time").value, temperature: $("nn-temp").value };
+  let opponent;
+  if (kind === "engine") opponent = { kind, name: id, params: prefs.engine_params, nodes: prefs.nodes || null, depth: prefs.depth || null, time_ms: prefs.time_ms || null };
+  else if (kind === "nn") opponent = { kind, id, temperature: parseFloat(prefs.temperature || "0") || 0 };
+  else { toast("Choose an opponent", true); return; }
+  btn.disabled = true; btn.textContent = kind === "nn" ? "Loading the network…" : "Starting…";
+  try {
+    const st = await api("/api/new", { opponent, color: S.color });
+    S.state = null; applyState(st);
+    api("/api/prefs", prefs).catch(() => {});
+  } catch (e) { toast(e.message, true); }
+  finally { btn.disabled = false; renderPanel(); }
+}
+async function resign() {
+  const btn = $("resign-btn");
+  if (!btn.classList.contains("confirm")) {
+    btn.classList.add("confirm"); btn.textContent = "Confirm resign";
+    setTimeout(() => { btn.classList.remove("confirm"); btn.textContent = "Resign"; }, 3000);
+    return;
+  }
+  btn.classList.remove("confirm"); btn.textContent = "Resign";
+  try { applyState(await api("/api/resign", { session: S.state.session })); } catch (e) { toast(e.message, true); }
+}
+const THEMES = ["auto", "light", "dark"];
+function applyTheme(t) {
+  document.documentElement.dataset.theme = t;
+  $("theme-name").textContent = cap(t);
+}
+
+// ---------- wiring ----------
+function wire() {
+  setupBoardInput();
+  $("opp-select").addEventListener("change", () => updateOpponentInfo(true));
+  $("color-seg").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) setColor(b.dataset.color); });
+  $("param-chips").addEventListener("click", (e) => {
+    const c = e.target.closest(".chip"); if (!c) return;
+    const inp = $("engine-params"), parts = inp.value.split(",").map((s) => s.trim()).filter((s) => s && !s.startsWith(c.dataset.k + "="));
+    parts.push(`${c.dataset.k}=${c.dataset.d}`); inp.value = parts.join(","); inp.focus();
+  });
+  $("start-btn").addEventListener("click", startGame);
+  $("setup-head").addEventListener("click", () => { S.setupOpen = $("setup").classList.contains("collapsed"); renderPanel(); });
+  $("resign-btn").addEventListener("click", resign);
+  $("replay-btn").addEventListener("click", openReplay);
+  $("rp-close").addEventListener("click", () => { showReplay(false); render(); });
+  $("rp-first").addEventListener("click", () => rpGo(0));
+  $("rp-prev").addEventListener("click", () => rpGo(S.rpIdx - 1));
+  $("rp-next").addEventListener("click", () => rpGo(S.rpIdx + 1));
+  $("rp-last").addEventListener("click", () => rpGo(1e9));
+  $("rp-slider").addEventListener("input", (e) => rpGo(+e.target.value));
+  $("moves").addEventListener("click", async (e) => {
+    const m = e.target.closest(".m[data-ply]"); if (!m || !S.state || S.state.status !== "over") return;
+    if (!S.replayOn) await openReplay();
+    rpGo(+m.dataset.ply);
+  });
+  $("belief-toggle").addEventListener("change", (e) => {
+    S.beliefOn = e.target.checked; S.belief = null;
+    api("/api/prefs", { belief: S.beliefOn }).catch(() => {});
+    refreshBelief(); renderBoard();
+  });
+  $("theme-btn").addEventListener("click", () => {
+    const cur = document.documentElement.dataset.theme || "auto";
+    const next = THEMES[(THEMES.indexOf(cur) + 1) % THEMES.length];
+    applyTheme(next); api("/api/prefs", { theme: next }).catch(() => {});
+  });
+  $("quit-btn").addEventListener("click", async () => {
+    S.quit = true;
+    try { await api("/api/quit", {}); } catch (_) {}
+    $("quit-cover").classList.add("on");
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.target.matches("input, select, textarea")) return;
+    if (S.replayOn) {
+      if (e.key === "ArrowLeft") { rpGo(S.rpIdx - 1); e.preventDefault(); }
+      else if (e.key === "ArrowRight") { rpGo(S.rpIdx + 1); e.preventDefault(); }
+      else if (e.key === "Home") { rpGo(0); e.preventDefault(); }
+      else if (e.key === "End") { rpGo(1e9); e.preventDefault(); }
+      else if (e.key === "Escape") { showReplay(false); render(); }
+    } else if (e.key === "Escape") {
+      if (S.promo) { S.promo = null; renderBoardMsg(); } deselect();
+    } else if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && S.state && S.state.status === "over") {
+      openReplay().then(() => rpGo(e.key === "ArrowLeft" ? S.rpIdx - 1 : S.rpIdx));
+    }
+  });
+}
+
+async function boot() {
+  wire();
+  renderBoard(); renderPanel();
+  try {
+    S.catalog = await api("/api/catalog");
+    S.prefs = S.catalog.prefs || {};
+    applyTheme(S.prefs.theme || "auto");
+    S.beliefOn = !!S.prefs.belief && S.catalog.belief_available;
+    fillCatalog();
+    const st = await api("/api/state");
+    if (st.session) applyState(st); else render();
+  } catch (e) {
+    toast(e.status === 403 ? "This page needs the link printed by fogchess-play (with its token)." : "Cannot reach the game server: " + e.message, true);
+  }
+  pollLoop();
+}
+window.FOG = S; // for debugging / tests
+boot();
+})();
+</script>
+</body>
+</html>

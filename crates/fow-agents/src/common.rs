@@ -249,6 +249,63 @@ pub fn king_capture_probs(
     kc
 }
 
+/// Marginal entropy (nats) of every square's content under the belief:
+/// empty or one of the six enemy piece kinds; 0 on visible squares.
+pub fn square_entropies(belief: &Belief, obs: &Observation) -> [f64; 64] {
+    let mut h = [0.0f64; 64];
+    let marg = belief.marginals();
+    let fog = !obs.visible;
+    for (sq, hs) in h.iter_mut().enumerate() {
+        if fog & (1u64 << sq) == 0 {
+            continue;
+        }
+        let mut ps = [0.0f64; 7];
+        for (k, p) in ps.iter_mut().take(6).enumerate() {
+            *p = marg.piece[k][sq];
+        }
+        ps[6] = marg.empty[sq];
+        let z: f64 = ps.iter().sum();
+        if z > 0.0 {
+            *hs = ps
+                .iter()
+                .filter(|&&p| p > 0.0)
+                .map(|&p| -(p / z) * (p / z).ln())
+                .sum();
+        }
+    }
+    h
+}
+
+/// IG(m): posterior expectation (over `worlds`) of the summed marginal
+/// entropy `h` of the squares that become visible after each move.
+pub fn info_gain(
+    states: &[Position],
+    worlds: &[World],
+    moves: &[Move],
+    obs: &Observation,
+    h: &[f64; 64],
+) -> Vec<f64> {
+    let us = obs.observer;
+    let mut ig = vec![0.0; moves.len()];
+    let tw = total_weight(worlds).max(1e-300);
+    for &(i, w) in worlds {
+        let pos = &states[i];
+        for (j, &m) in moves.iter().enumerate() {
+            let mut b = pos.after(m).visible(us) & !obs.visible;
+            let mut s = 0.0;
+            while b != 0 {
+                s += h[b.trailing_zeros() as usize];
+                b &= b - 1;
+            }
+            ig[j] += w * s;
+        }
+    }
+    for x in ig.iter_mut() {
+        *x /= tw;
+    }
+    ig
+}
+
 /// A legal king capture on the visible board (first in canonical order).
 pub fn visible_king_capture(obs: &Observation, moves: &[Move]) -> Option<Move> {
     let king = obs.enemy_visible[PieceKind::King.index()];

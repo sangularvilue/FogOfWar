@@ -43,7 +43,7 @@ engine_config! {
         worlds: usize = 256, "worlds sampled from the belief per decision (all of P if |P| <= worlds)";
         value: f32 = 1.0, "weight of E[win probability after the move]";
         kc: f32 = 1.0, "penalty weight of P(our king capturable right after the move)";
-        info: f32 = 0.0, "weight of the expected information gain (nats of marginal entropy revealed)";
+        info: f32 = 0.005, "weight of the expected information gain (nats of marginal entropy revealed)";
         qs: bool = true, "value by quiescence search (true) or static evaluation (false)";
         scale: f64 = 400.0, "win-probability logistic scale (cp per factor 10 of odds)";
         temp: f32 = 0.0, "softmax temperature over Q (0 = uniform over the best)";

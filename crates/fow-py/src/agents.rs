@@ -4,37 +4,52 @@
 //! `Game`) raises `TypeError`.
 //!
 //! [`build_agent`] is the single place where the bindings turn a spec string
-//! into an agent (used by `Engine` and by `generate_games`); switch it to a
-//! wider registry to make new engines (E4/E5) available to Python.
+//! into an agent (used by `Engine` and by `generate_games`). It, and the
+//! engine lists (`engine_names`, `engine_help`, `engine_info` — used e.g. by
+//! the GUI `fogchess.play` to fill its opponent menu), all read the one
+//! registry returned by [`registry`]: **to make new engines (E4/E5)
+//! available to Python, return the wider registry there**
+//! (`fow_agents::engines()`); nothing else needs to change.
 
 use std::sync::{Mutex, MutexGuard};
 
 use fow_core::encode::move_to_action;
 use fow_core::{Color, Observation, NUM_ACTIONS};
-use fow_engine::{Agent, AgentInfo, Limits};
+use fow_engine::{Agent, AgentInfo, EngineEntry, Limits};
 use numpy::{PyArray1, PyArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList};
 
 use crate::observation::PyObservation;
 use crate::util::{color_arg, color_name};
+
+/// THE engine registry of the bindings: every engine `Engine`,
+/// `generate_games`, `engine_names`, `engine_help` and `engine_info` know.
+/// Cheating oracles in it are never built (`make_agent_in` refuses them)
+/// and never listed.
+pub fn registry() -> &'static [EngineEntry] {
+    fow_engine::ENGINES
+}
 
 /// Builds an honest agent from a spec (`"guardian"`, `"greedy:temp=0.3"`).
 /// THE agent constructor of the bindings: `Engine`, `generate_games` and
 /// `engine_names` all go through this module.
 pub fn build_agent(spec: &str) -> Result<Box<dyn Agent>, String> {
-    fow_engine::make_agent(spec)
+    fow_engine::make_agent_in(registry(), spec)
 }
 
 /// Names of the engines [`build_agent`] knows.
 pub fn known_engines() -> Vec<String> {
-    fow_engine::agent_names().into_iter().map(String::from).collect()
+    fow_engine::agent_names_in(registry())
+        .into_iter()
+        .map(String::from)
+        .collect()
 }
 
 /// Help text for the spec syntax and every engine's parameters.
 pub fn engines_help() -> String {
-    fow_engine::agent_specs_help()
+    fow_engine::agent_specs_help_in(registry())
 }
 
 /// `engine_names() -> list[str]`: engine names accepted by `Engine` and
@@ -48,6 +63,40 @@ pub fn engine_names() -> Vec<String> {
 #[pyfunction]
 pub fn engine_help() -> String {
     engines_help()
+}
+
+/// `engine_info() -> list[dict]`: one dict per engine of `engine_names()`
+/// (same order): `{"name", "id", "summary", "params": [{"key", "default",
+/// "help"}, ...]}` — the structured form of `engine_help()`. Oracles are
+/// not listed.
+#[pyfunction]
+pub fn engine_info(py: Python<'_>) -> PyResult<Bound<'_, PyList>> {
+    let out = PyList::empty(py);
+    for name in known_engines() {
+        let d = PyDict::new(py);
+        d.set_item("name", &name)?;
+        let params = PyList::empty(py);
+        match registry().iter().find(|e| e.name == name) {
+            Some(e) => {
+                d.set_item("id", e.id)?;
+                d.set_item("summary", e.summary)?;
+                for (key, default, help) in (e.help)() {
+                    let p = PyDict::new(py);
+                    p.set_item("key", key)?;
+                    p.set_item("default", default)?;
+                    p.set_item("help", help)?;
+                    params.append(p)?;
+                }
+            }
+            None => {
+                d.set_item("id", "")?;
+                d.set_item("summary", "")?;
+            }
+        }
+        d.set_item("params", params)?;
+        out.append(d)?;
+    }
+    Ok(out)
 }
 
 /// Extracts an `Observation` argument; anything else is a `TypeError`.
@@ -119,7 +168,7 @@ fn check_decision(obs: &Observation) -> PyResult<()> {
     Ok(())
 }
 
-/// `Engine(spec, seed=0, nodes=None, depth=None)`: a Rust engine
+/// `Engine(spec, seed=0, nodes=None, depth=None, time_ms=None)`: a Rust engine
 /// implementing the `Opponent` protocol (`reset(color, seed)`,
 /// `observe(obs)`, `act(obs) -> action`).
 ///
@@ -128,6 +177,8 @@ fn check_decision(obs: &Observation) -> PyResult<()> {
 ///   game started implicitly by the first `observe`.
 /// * `nodes` / `depth`: search limits for searching engines (heuristic
 ///   engines ignore them).
+/// * `time_ms`: wall-clock limit per move for searching engines that
+///   support it (NOT reproducible; for interactive play, not evaluation).
 ///
 /// Feed it every observation of its own colour (`observe`); `act(obs)` and
 /// `policy(obs)` first forward `obs` if it is not the latest observation.
@@ -150,8 +201,14 @@ impl PyEngine {
 #[pymethods]
 impl PyEngine {
     #[new]
-    #[pyo3(signature = (spec, seed = 0, nodes = None, depth = None))]
-    fn py_new(spec: &str, seed: u64, nodes: Option<u64>, depth: Option<u32>) -> PyResult<Self> {
+    #[pyo3(signature = (spec, seed = 0, nodes = None, depth = None, time_ms = None))]
+    fn py_new(
+        spec: &str,
+        seed: u64,
+        nodes: Option<u64>,
+        depth: Option<u32>,
+        time_ms: Option<u64>,
+    ) -> PyResult<Self> {
         let agent = build_agent(spec).map_err(PyValueError::new_err)?;
         Ok(PyEngine {
             spec: spec.to_string(),
@@ -160,7 +217,7 @@ impl PyEngine {
             limits: Limits {
                 nodes,
                 depth,
-                time_ms: None,
+                time_ms,
             },
             state: Mutex::new(EngineState {
                 agent,
@@ -275,6 +332,17 @@ impl PyEngine {
         self.seed
     }
 
+    /// The search limits passed at construction: `{"nodes", "depth",
+    /// "time_ms"}` (each int or None).
+    #[getter]
+    fn limits<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("nodes", self.limits.nodes)?;
+        d.set_item("depth", self.limits.depth)?;
+        d.set_item("time_ms", self.limits.time_ms)?;
+        Ok(d)
+    }
+
     /// Colour of the current game (None before the first reset/observe).
     #[getter]
     fn color(&self) -> Option<usize> {
@@ -301,6 +369,17 @@ mod tests {
         }
         assert!(build_agent("oracle-greedy").is_err());
         assert!(build_agent("nosuch").is_err());
+    }
+
+    #[test]
+    fn engine_lists_follow_the_one_registry() {
+        let names = known_engines();
+        for n in &names {
+            let e = registry().iter().find(|e| e.name == n.as_str()).unwrap();
+            assert!(!e.is_oracle());
+        }
+        let honest = registry().iter().filter(|e| !e.is_oracle()).count();
+        assert_eq!(names.len(), honest);
     }
 
     #[test]

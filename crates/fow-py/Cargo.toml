@@ -19,6 +19,7 @@ crate-type = ["cdylib", "rlib"]
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
+fow-belief = { path = "../fow-belief" }
 fow-core = { path = "../fow-core" }
 fow-data = { path = "../fow-data" }
 fow-engine = { path = "../fow-engine" }

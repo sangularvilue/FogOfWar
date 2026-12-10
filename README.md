@@ -52,6 +52,26 @@ pytest python/tests
 
 See [python/README.md](python/README.md) for the Python API and training.
 
+## Play it (desktop app)
+
+A GUI to play Fog of War against any engine or trained network. While the
+game runs you see only what your pieces see; after it ends you get the true
+board and a side-by-side replay.
+
+```bash
+./installer/macos/install.sh            # macOS: builds and installs ~/Applications/Fog of War Chess.app
+./installer/linux/install.sh            # Linux: fogchess-play command + menu entry (opens in the browser)
+python -m fogchess.play                 # or, from a dev venv (pip install pywebview for a window)
+```
+
+See [installer/macos/README.md](installer/macos/README.md) and the *Play*
+section of [python/README.md](python/README.md).
+
+| | |
+|---|---|
+| ![Start as White](docs/screenshots/01-start-white.png) | ![Mid-game fog](docs/screenshots/02-midgame-fog.png) |
+| ![Game over: the fog lifts](docs/screenshots/04-game-over.png) | ![Replay: true board and your view](docs/screenshots/05-replay.png) |
+
 ## Rules cross-check
 
 ```bash

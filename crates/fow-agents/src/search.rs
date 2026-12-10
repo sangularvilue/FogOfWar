@@ -48,6 +48,7 @@ engine_config! {
         depth: u32 = 3, "alpha-beta depth per world (plies, + quiescence)";
         temp: f32 = 0.0, "softmax temperature over Q in win-probability units (0 = uniform over the best)";
         lambda: f32 = 0.0, "extra penalty lambda * P(our king capturable right after the move)";
+        info: f32 = 0.0, "weight of the expected information gain (nats of belief marginal entropy revealed by the move)";
         kcworlds: usize = 512, "worlds used to estimate P(king capturable)";
         kcmix: bool = true, "Q = (1 - P_kc) * E[win prob | king safe after the move], with P_kc from kcworlds (false: plain mean over the searched worlds)";
         scale: f64 = 400.0, "win-probability logistic scale (cp per factor 10 of odds)";
@@ -229,7 +230,15 @@ impl SearchAgent {
             })
             .collect();
         let lambda = self.cfg.lambda as f64;
-        let score: Vec<f64> = q.iter().zip(&kc).map(|(a, b)| a - lambda * b).collect();
+        let mut score: Vec<f64> = q.iter().zip(&kc).map(|(a, b)| a - lambda * b).collect();
+        if self.cfg.info != 0.0 {
+            let belief = self.tracker.belief();
+            let h = crate::common::square_entropies(belief, obs);
+            let ig = crate::common::info_gain(belief.states(), &worlds, &moves, obs, &h);
+            for (s, g) in score.iter_mut().zip(&ig) {
+                *s += self.cfg.info as f64 * g;
+            }
+        }
         let policy = make_policy(&moves, &score, self.cfg.temp, self.cfg.mix);
         let best = argmax(&score);
         let search_secs = t0.elapsed().as_secs_f64();

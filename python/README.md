@@ -103,7 +103,8 @@ black)` does this for two `Opponent`s.
 | `SingleAgentEnv(opponent=None, agent_color=0, max_plies=None, fen=None, illegal_action="raise")` | `reset(seed=None, options=None)`, `step(a)`, `agent_color`, `legal_action_mask()`, `render()`, `referee`; info: `legal_action_mask`, `to_play`, `ply`, `agent_color`, `outcome`, `new_observations`, `illegal_action` |
 | `SingleAgentGymEnv(...)` (needs gymnasium; also `gymnasium.make("fogchess/FogChess-v0")`) | obs `{"planes": Box(16,8,8), "action_mask": MultiBinary(4672)}`, `Discrete(4672)`, `action_masks()`, `info["observation"]` |
 | agents | `Opponent` protocol (`reset(color, seed)`, `observe(obs)`, `act(obs) -> int`), `RandomOpponent(seed)`, `CallableOpponent(fn)`, `as_opponent(x)`, `play_game(white, black, fen=, max_plies=, seed=) -> Game` |
-| `Engine(spec, seed=0, nodes=None, depth=None)` — Rust engines (`engine_names()`: random, greedy, scout, guardian; `engine_help()` lists parameters) | `Opponent` protocol: `reset(color, seed=None)`, `observe(obs)`, `act(obs) -> int`; `policy(obs)` → float32 (4672,) dense, `policy_moves(obs)` → `[(uci, p)]`, `last_info()` → `{value, belief_size, notes}` or None, `name`, `spec`, `seed`, `color`. Accepts **only** `Observation`s (a `Game` raises `TypeError`); `act`/`policy` first feed `obs` if it is new |
+| `Engine(spec, seed=0, nodes=None, depth=None, time_ms=None)` — Rust engines (`engine_names()`: random, greedy, scout, guardian; `engine_help()` lists parameters; `engine_info()` → `[{name, id, summary, params: [{key, default, help}]}]`, all from the one registry `build_agent` uses) | `Opponent` protocol: `reset(color, seed=None)`, `observe(obs)`, `act(obs) -> int`; `policy(obs)` → float32 (4672,) dense, `policy_moves(obs)` → `[(uci, p)]`, `last_info()` → `{value, belief_size, notes}` or None, `name`, `spec`, `seed`, `color`, `limits` → `{nodes, depth, time_ms}`. Accepts **only** `Observation`s (a `Game` raises `TypeError`); `act`/`policy` first feed `obs` if it is new |
+| `Belief(color, max_states=100000, seed=0)` — the set of true positions consistent with one player's observations (`fow-belief`) | `update(obs)` (every observation of `color`, in order; anything but an `Observation` raises `TypeError`, the other colour's `ValueError`), `marginals()` → float32 (7,8,8) in the observer's orientation: planes 0–5 P(enemy P..K on the square), 6 P(empty); `len(b)` (positions tracked), `status` (`exact` / `sampled` / `approximate`), `entropy()`, `color`, `ply` |
 | `FeatureEncoder(color=None)` — NN features v1 (`docs/FEATURES.md`) | `reset(color)`, `observe(obs)` (every observation, in order), `planes()` float32 (32,8,8), `planes_u8()` uint8 (the stored training form), `num_planes`, `version`, `version_id`, `color`, `ply` |
 | `generate_games(white_specs, black_specs, games, seed=0, threads=0, max_plies=300, opening_random_plies=0, opening_random_prob=1.0, temperature=1.0, game_offset=0, nodes=None, depth=None)` | parallel engine-vs-engine imitation data → dict of NumPy arrays (see *Training*); GIL released; deterministic per `(seed, game index)` |
 | misc | `render_observation(obs, perspective="observer"/"rotated"/"white", unicode=False)`, `IllegalMoveError` (a `ValueError`), `NUM_PLANES` = 16, `NUM_ACTIONS` = 4672, `NUM_FEATURE_PLANES` = 32, `FEATURES_VERSION` = 1, `FEATURE_PLANE_NAMES`, `WHITE` = 0, `BLACK` = 1, `START_FEN`, `OBS_BYTES_LEN` |
@@ -132,6 +133,53 @@ Throughput (one core, Linux x86-64 dev box, `pytest -s python/tests/test_through
 ~430k random plies/s via `Game`, ~200–270k plies/s via the envs, ~1.1M
 observations/s for `planes()` + `legal_action_mask()` (single calls, or
 batched into reused `out=` buffers; ~0.7M/s batched into fresh arrays).
+
+## Play in a window (`fogchess.play`)
+
+A desktop GUI for a human against any engine of the registry or any trained
+network: fog rendering, click or drag moves, promotion picker, castling by
+moving the king two squares, a move list with `?` for the opponent's moves,
+captured/lost material, and after the game the true board, the full move
+list and a replay of the true board next to your foggy view (←/→). Light
+and dark themes. Optional assist: "show my belief" shades fogged squares by
+the probability of an enemy piece (`Belief` above; only your observations
+go in).
+
+```bash
+pip install pywebview                 # optional: native window (else your browser)
+pip install torch                     # optional: neural-network opponents
+python -m fogchess.play               # or: fogchess-play  [--browser] [--port N] [--models DIR] [--no-open]
+```
+
+On a Mac, `installer/macos/install.sh` builds and installs it as an app
+(see `installer/macos/README.md`).
+
+* Opponents: the engines come from `engine_info()` at run time (new engines
+  in the registry appear automatically, with their parameters as options
+  and node/depth/time limits); networks are the `*.pt` files in the models
+  folder (`--models`, else `$FOGCHESS_MODELS`, else
+  `~/Library/Application Support/FogOfWarChess/models` on macOS,
+  `~/.local/share/fogofwarchess/models` elsewhere) and `runs/train/*/best.pt`
+  of the checkout, described from their `summary.json`. They are offered
+  only if `torch` imports, and load lazily on `cuda`, else `mps`, else
+  `cpu` (`FOGCHESS_DEVICE` overrides).
+* Architecture: `fogchess/play/server.py` is a standard-library
+  `ThreadingHTTPServer` on 127.0.0.1 (random port, per-run token, Host
+  check, strict CSP) serving one self-contained page
+  (`static/index.html`, no CDN) and a small JSON API; the opponent thinks
+  in a background thread and the page long-polls `/api/state`. The window
+  is pywebview when importable (closing it stops the server), else the
+  default browser plus an in-page Quit button / Ctrl-C.
+* No cheating for the human: `GameSession` owns the referee `Game`; while a
+  game runs, responses contain only the human's own `Observation` data
+  (own pieces, visible squares, visible enemy pieces, own legal moves) and
+  `?` for every opponent move. The true board, the hidden pieces and the
+  opponent's moves are sent only once the game is over (`reveal`,
+  `/api/replay`). The opponent follows `play_game` semantics: it receives
+  each of its observations, including the one right after its own move.
+  `python/tests/test_play.py` checks every response against the human's
+  observation and plays scripted games that differ only behind the fog to
+  check that the responses are identical.
 
 ## Training (supervised imitation, Phase III)
 

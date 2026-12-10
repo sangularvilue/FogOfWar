@@ -90,6 +90,7 @@ dependencies = [
 name = "fow-py"
 version = "0.1.0"
 dependencies = [
+ "fow-belief",
  "fow-core",
  "fow-data",
  "fow-engine",
