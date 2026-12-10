@@ -17,6 +17,7 @@ for training neural networks against it.
 
 See [DESIGN.md](DESIGN.md) for the rules, contracts, roadmap and lessons from
 prior work (the Obscuro paper and the obscuro-chess JS engine).
+[docs/STATUS.md](docs/STATUS.md) says where the work stands and what is next.
 
 ## Current strength (colour-balanced matches, 95% CIs)
 
