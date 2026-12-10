@@ -238,11 +238,13 @@ def _checkpoints_in(models_dir: Path) -> List[Path]:
 
 def discover_models(models_dirs: Sequence[Path], repo_root: Optional[Path]) -> List[ModelEntry]:
     """Every checkpoint in ``models_dirs`` (in order), then the checkout's
+    ``models/*/best.pt`` (networks shipped in the repo) and
     ``runs/train/*/best.pt``; copies of the same file are listed once."""
     candidates: List[Tuple[Path, str]] = []
     for d in models_dirs:
         candidates += [(p, "models") for p in _checkpoints_in(Path(d))]
     if repo_root is not None:
+        candidates += [(p, "checkout") for p in sorted((repo_root / "models").glob("*/best.pt"))]
         candidates += [(p, "checkout") for p in sorted((repo_root / "runs" / "train").glob("*/best.pt"))]
     seen: Dict[str, bool] = {}
     out: List[ModelEntry] = []

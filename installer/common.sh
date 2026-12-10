@@ -236,12 +236,12 @@ build_and_install() {
 }
 
 # copy_models REPO MODELS_DIR: copies every trained network of the checkout
-# (runs/train/<run>/best.pt plus its summary.json/model.json, which give the
+# (models/<name>/best.pt shipped in the repo and runs/train/<run>/best.pt plus its summary.json/model.json, which give the
 # GUI a description) into MODELS_DIR/<run>/. Unchanged files are skipped.
 copy_models() {
     local repo=$1 dest=$2 src dir name f copied=0 same=0
     say "Neural networks"
-    for src in "$repo"/runs/train/*/best.pt; do
+    for src in "$repo"/models/*/best.pt "$repo"/runs/train/*/best.pt; do
         [[ -f $src ]] || continue
         dir=$(dirname "$src")
         name=$(basename "$dir")
@@ -258,7 +258,7 @@ copy_models() {
         [[ -f $dir/summary.json ]] || info "note: $name has no summary.json (still training?); copied best.pt only"
     done
     if [[ $copied == 0 && $same == 0 ]]; then
-        info "No trained networks in $repo/runs/train/*/best.pt."
+        info "No trained networks in $repo/models/*/best.pt or $repo/runs/train/*/best.pt."
         info "To play against one later, put its .pt file (plus summary.json, if you have"
         info "it) in a folder of its own under $dest."
     else
