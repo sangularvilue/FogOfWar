@@ -1,0 +1,444 @@
+{
+ "header": {
+  "type": "config",
+  "algorithm": "ppo",
+  "device": "cpu",
+  "params": 1025683,
+  "model_config": {
+   "in_planes": 41,
+   "channels": 64,
+   "blocks": 6,
+   "se_ratio": 4,
+   "value_channels": 32,
+   "value_hidden": 256,
+   "belief_channels": 32,
+   "features_version": 2,
+   "belief_states": 20000,
+   "extra": {}
+  },
+  "features": {
+   "version": 2,
+   "num_planes": 41,
+   "belief_states": 20000
+  },
+  "init": "models/e5e4-imitation-v2-6x64/best.pt",
+  "engines": {
+   "bayes:states=30000": 3.0,
+   "guardian": 1.0,
+   "search:worlds=16,kcworlds=256,states=30000": 1.0
+  },
+  "args": {
+   "init": "models/e5e4-imitation-v2-6x64/best.pt",
+   "out": "runs/rl/ppo_e5e4_v2",
+   "minutes": 150.0,
+   "iterations": null,
+   "envs": 64,
+   "rollout": 32,
+   "epochs": 2,
+   "minibatch": 512,
+   "lr": 3e-05,
+   "lr_final_frac": 0.3,
+   "gamma": 1.0,
+   "gae_lambda": 0.95,
+   "clip": 0.2,
+   "vf_coef": 0.5,
+   "ent_coef": 0.003,
+   "kl_coef": 0.1,
+   "kl_coef_final": 0.02,
+   "belief_coef": 0.25,
+   "target_kl": 0.03,
+   "grad_clip": 1.0,
+   "value_warmup": 5,
+   "warmup_lr": 0.0002,
+   "engines": [
+    "bayes:states=30000@3",
+    "guardian@1",
+    "search:worlds=16,kcworlds=256,states=30000@1"
+   ],
+   "league_init": true,
+   "snapshot_every": 25,
+   "snapshot_share": 0.3,
+   "max_snapshots": 4,
+   "snapshot_temperature": 1.0,
+   "pfsp_power": 1.0,
+   "pfsp_floor": 0.05,
+   "max_plies": 300,
+   "threads": 2,
+   "torch_threads": 2,
+   "device": "auto",
+   "seed": 1,
+   "save_every": 5,
+   "quiet": false
+  },
+  "torch": "2.15.0+cpu",
+  "torch_threads": 2,
+  "env_threads": 2
+ },
+ "summary": {
+  "iterations": 113,
+  "samples": 231424,
+  "seconds": 9019.162860155106,
+  "samples_per_second": 25.659144152466766,
+  "params": 1025683,
+  "opponent_totals": {
+   "search:worlds=16,kcworlds=256,states=30000": [
+    233,
+    13,
+    1112
+   ],
+   "guardian": [
+    281,
+    5,
+    76
+   ],
+   "external:init": [
+    413,
+    7,
+    231
+   ],
+   "bayes:states=30000": [
+    986,
+    180,
+    2165
+   ],
+   "external:snap25": [
+    246,
+    5,
+    155
+   ],
+   "external:snap50": [
+    146,
+    10,
+    98
+   ],
+   "external:snap75": [
+    82,
+    11,
+    64
+   ],
+   "external:snap100": [
+    17,
+    6,
+    23
+   ]
+  },
+  "league": [
+   {
+    "name": "bayes:states=30000",
+    "kind": "engine",
+    "active": true,
+    "games": 3331,
+    "score": 0.5074,
+    "score_all": 0.323,
+    "weight": 0.4561
+   },
+   {
+    "name": "guardian",
+    "kind": "engine",
+    "active": true,
+    "games": 362,
+    "score": 0.7696,
+    "score_all": 0.7831,
+    "weight": 0.0711
+   },
+   {
+    "name": "search:worlds=16,kcworlds=256,states=30000",
+    "kind": "engine",
+    "active": true,
+    "games": 1358,
+    "score": 0.326,
+    "score_all": 0.1764,
+    "weight": 0.208
+   },
+   {
+    "name": "external:init",
+    "kind": "snapshot",
+    "active": true,
+    "games": 651,
+    "score": 0.7402,
+    "score_all": 0.6398,
+    "weight": 0.0344
+   },
+   {
+    "name": "external:snap25",
+    "kind": "snapshot",
+    "active": true,
+    "games": 406,
+    "score": 0.6569,
+    "score_all": 0.6121,
+    "weight": 0.0454
+   },
+   {
+    "name": "external:snap50",
+    "kind": "snapshot",
+    "active": true,
+    "games": 254,
+    "score": 0.6054,
+    "score_all": 0.5945,
+    "weight": 0.0522
+   },
+   {
+    "name": "external:snap75",
+    "kind": "snapshot",
+    "active": true,
+    "games": 157,
+    "score": 0.5559,
+    "score_all": 0.5573,
+    "weight": 0.0587
+   },
+   {
+    "name": "external:snap100",
+    "kind": "snapshot",
+    "active": true,
+    "games": 46,
+    "score": 0.44,
+    "score_all": 0.4348,
+    "weight": 0.0741
+   }
+  ],
+  "final": {
+   "type": "iter",
+   "iteration": 113,
+   "samples": 231424,
+   "elapsed": 9019.131762266159,
+   "seconds": 88.39408230781555,
+   "rollout_seconds": 69.31036043167114,
+   "nn_seconds": 18.7263126373291,
+   "env_seconds": 49.63083600997925,
+   "update_seconds": 19.08372187614441,
+   "samples_per_second": 23.16897179687018,
+   "rollout_steps_per_second": 29.548252054164376,
+   "external_moves": 687,
+   "episodes": 56,
+   "mean_plies": 73.82142857142857,
+   "results": {
+    "external:snap100": [
+     3,
+     1,
+     2
+    ],
+    "bayes:states=30000": [
+     13,
+     1,
+     12
+    ],
+    "search:worlds=16,kcworlds=256,states=30000": [
+     2,
+     1,
+     8
+    ],
+    "external:snap75": [
+     1,
+     1,
+     3
+    ],
+    "external:snap50": [
+     1,
+     0,
+     2
+    ],
+    "external:init": [
+     2,
+     0,
+     0
+    ],
+    "external:snap25": [
+     1,
+     0,
+     1
+    ],
+    "guardian": [
+     1,
+     0,
+     0
+    ]
+   },
+   "score": {
+    "external:snap100": 0.5833333333333334,
+    "bayes:states=30000": 0.5192307692307693,
+    "search:worlds=16,kcworlds=256,states=30000": 0.22727272727272727,
+    "external:snap75": 0.3,
+    "external:snap50": 0.3333333333333333,
+    "external:init": 1.0,
+    "external:snap25": 0.5,
+    "guardian": 1.0
+   },
+   "return_mean": -0.017334330826997757,
+   "loss": 0.4436713382601738,
+   "pg": -0.0013601583777926862,
+   "value": 0.7896956205368042,
+   "entropy": 0.9294779747724533,
+   "kl_ref": 0.28633278235793114,
+   "belief": 0.18898184411227703,
+   "approx_kl": -9.771788973012008e-05,
+   "clipfrac": 0.0,
+   "grad_norm": 1.8146028965711594,
+   "beta": 0.020000000000000004,
+   "lr": 9.000000000000002e-06,
+   "minibatches": 8,
+   "early_stop": false,
+   "warmup": false,
+   "explained_var": 0.47385847568511963
+  }
+ },
+ "evaluation": {
+  "ppo_e5e4_v2": {
+   "checkpoint": "runs/rl/ppo_e5e4_v2/best.pt",
+   "features": {
+    "version": 2,
+    "num_planes": 41,
+    "belief_states": 20000
+   },
+   "temperature": 0.0,
+   "games": 200,
+   "seed": 1,
+   "nn": {
+    "guardian": {
+     "games": 200,
+     "wins": 188,
+     "draws": 3,
+     "losses": 9,
+     "score": 0.9475,
+     "ci95": 0.02979743926807593,
+     "elo": 502.56796609366125,
+     "as_white": {
+      "games": 100,
+      "wins": 93,
+      "draws": 2,
+      "losses": 5,
+      "score": 0.94,
+      "ci95": 0.04466013520767348,
+      "elo": 477.99064128642203
+     },
+     "as_black": {
+      "games": 100,
+      "wins": 95,
+      "draws": 1,
+      "losses": 4,
+      "score": 0.955,
+      "ci95": 0.03963071454507899,
+      "elo": 530.7163431233611
+     },
+     "mean_plies": 48.7,
+     "reasons": {
+      "king_captured": 197,
+      "repetition": 3
+     },
+     "agent_ms_per_move": 2.9210239920864285,
+     "opponent_ms_per_move": 0.028052402683171815,
+     "seconds": 9.737719535827637
+    },
+    "bayes": {
+     "games": 200,
+     "wins": 131,
+     "draws": 19,
+     "losses": 50,
+     "score": 0.7025,
+     "ci95": 0.059800018066920514,
+     "elo": 149.26374340501962,
+     "as_white": {
+      "games": 100,
+      "wins": 68,
+      "draws": 8,
+      "losses": 24,
+      "score": 0.72,
+      "ci95": 0.08394530205659953,
+      "elo": 164.06978603561973
+     },
+     "as_black": {
+      "games": 100,
+      "wins": 63,
+      "draws": 11,
+      "losses": 26,
+      "score": 0.685,
+      "ci95": 0.08547415227465381,
+      "elo": 134.95200708113003
+     },
+     "mean_plies": 69.215,
+     "reasons": {
+      "king_captured": 181,
+      "repetition": 19
+     },
+     "agent_ms_per_move": 7.066015696321546,
+     "opponent_ms_per_move": 48.30106572578893,
+     "seconds": 196.6007912158966
+    },
+    "search": {
+     "games": 200,
+     "wins": 117,
+     "draws": 10,
+     "losses": 73,
+     "score": 0.61,
+     "ci95": 0.06596392496649152,
+     "elo": 77.70609119370711,
+     "as_white": {
+      "games": 100,
+      "wins": 61,
+      "draws": 4,
+      "losses": 35,
+      "score": 0.63,
+      "ci95": 0.09304397570042572,
+      "elo": 92.45553015463472
+     },
+     "as_black": {
+      "games": 100,
+      "wins": 56,
+      "draws": 6,
+      "losses": 38,
+      "score": 0.59,
+      "ci95": 0.09383302599659017,
+      "elo": 63.22726196896343
+     },
+     "mean_plies": 58.695,
+     "reasons": {
+      "king_captured": 190,
+      "repetition": 10
+     },
+     "agent_ms_per_move": 7.8753602463088175,
+     "opponent_ms_per_move": 103.37926715218752,
+     "seconds": 327.66835021972656
+    }
+   },
+   "baselines": {}
+  },
+  "ppo_e5e4_v2_vs_init": {
+   "games": 200,
+   "wins": 101,
+   "draws": 28,
+   "losses": 71,
+   "score": 0.575,
+   "ci95": 0.0635758163306658,
+   "elo": 52.51156585572754,
+   "as_white": {
+    "games": 100,
+    "wins": 48,
+    "draws": 14,
+    "losses": 38,
+    "score": 0.55,
+    "ci95": 0.09080671002661965,
+    "elo": 34.86007028756008
+   },
+   "as_black": {
+    "games": 100,
+    "wins": 53,
+    "draws": 14,
+    "losses": 33,
+    "score": 0.6,
+    "ci95": 0.0891898440565308,
+    "elo": 70.43650362227247
+   },
+   "mean_plies": 62.145,
+   "reasons": {
+    "repetition": 28,
+    "king_captured": 172
+   },
+   "agent_ms_per_move": 5.12514281277113,
+   "opponent_ms_per_move": 5.6005618763957425,
+   "seconds": 66.87581968307495,
+   "a": "runs/rl/ppo_e5e4_v2/best.pt",
+   "b": "models/e5e4-imitation-v2-6x64/best.pt",
+   "random_moves": 2,
+   "seed": 7
+  }
+ }
+}

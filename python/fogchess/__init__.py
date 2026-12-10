@@ -19,8 +19,10 @@ Quick reference
 ``Engine(spec, seed=0)``                Rust engine (random/greedy/scout/guardian/bayes/search) as an ``Opponent``
 ``FeatureEncoder(version=2)``           NN input features from one player's observation stream (v1: 32, v2: 41 planes)
 ``Belief(color)``                      positions consistent with one player's own observations; marginals
+``VecEnv(num_envs, opponents)``         batched Rust RL env: N learner games vs engines / external opponents
 ``generate_games``                      parallel engine-vs-engine imitation data (dict of arrays)
 ``fogchess.nn``                         PyTorch model / training / NNAgent (needs torch; import explicitly)
+``fogchess.rl``                         PPO + league on ``VecEnv`` (needs torch; import explicitly)
 ``fogchess.play``                       desktop GUI: play against any engine or network (``python -m fogchess.play``)
 """
 
@@ -43,6 +45,7 @@ from ._fogchess import (
     IllegalMoveError,
     Observation,
     Outcome,
+    VecEnv,
     __version__,
     encode_batch,
     engine_help,
@@ -91,6 +94,7 @@ __all__ = [
     "Outcome",
     "RandomOpponent",
     "SingleAgentEnv",
+    "VecEnv",
     "__version__",
     "as_opponent",
     "encode_batch",

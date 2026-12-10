@@ -29,6 +29,8 @@ prior work (the Obscuro paper and the obscuro-chess JS engine).
 | E5 search, re-tuned belief, vs E4 bayes | 80.0 ± 4.0% (+241 Elo) |
 | NN `e5e4-imitation-v2-6x64` vs guardian / E4 bayes / E5 search | 91% / 41% / 12% |
 | NN v2 (belief input planes) vs NN v1 (same data, no belief planes) | 71.0 ± 6.0% (+156 Elo) |
+| NN `ppo-e5e4-v2-6x64` (PPO from the v2 net, league of engines + own snapshots) vs guardian / E4 bayes / E5 search | 95% / 70.3 ± 6.0% / 61.0 ± 6.6% |
+| NN `ppo-e5e4-v2-6x64` vs its imitation init | 57.5 ± 6.4% (+53 Elo) |
 
 E5 leaves its king capturable on ~0–0.5% of moves (guardian ~4%). The
 re-tuned belief keeps the true position in P on 72% of E5's decisions against
@@ -39,6 +41,12 @@ information set is the next lever. See
 [crates/fow-agents/README.md](crates/fow-agents/README.md) for every sweep
 (depth, worlds, prior, belief size) and the loss diagnosis, and
 [python/README.md](python/README.md) for the network experiments.
+
+The PPO network is the first network that beats E5. A re-check on other game
+seeds (100 games each) gave 71.5 ± 8.3% against E4 and 57.0 ± 9.6% against
+E5. Much of its gain is against the engines it trained with: head-to-head
+against its imitation init it scores only 57.5%. It comes from one 150-minute
+run on about 1.5 CPU cores, so it is a first data point, not a ceiling.
 
 ## Layout
 
@@ -51,6 +59,7 @@ information set is the next lever. See
 | `crates/fow-agents` | E4 bayes, E5 search, search oracle, full engine registry |
 | `crates/fow-arena` | `fow-arena` CLI: matches, round robins, Elo, anti-cheat, watch a game |
 | `crates/fow-data` | NN feature encoder (v1; v2 = v1 + belief-marginal planes) and training-data generation |
+| `crates/fow-rl` | Batched RL environment `VecEnv` (engine / external opponents, per-seat encoders: planes or raw observation streams) |
 | `crates/fow-py` + `python/fogchess` | Python package (PyO3/maturin): referee, observations, envs, engines, PyTorch training |
 | `tools/reference` | Independent Python rules implementation + dump checker |
 
