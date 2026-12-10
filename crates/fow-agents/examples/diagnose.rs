@@ -4,13 +4,19 @@
 //!
 //! ```text
 //! cargo run --release -p fow-agents --example diagnose -- \
-//!     [--search SPEC] [--opponent SPEC] [--games N] [--seed S]
+//!     [--search SPEC] [--opponent SPEC] [--games N] [--seed S] \
+//!     [--threads T] [--belief-threads B] [--max-plies P]
 //! ```
+//!
+//! Games run on `T` threads (default 3); every game runs inside its own
+//! rayon pool of `B` threads (default 1), so belief times are per-core and
+//! the machine load is bounded by `T·B`. Results do not depend on either.
 //!
 //! For every decision of the search agent it records whether the true
 //! position is in the belief P (and its rank / log-weight), |P| and the
-//! belief status. For every move that leaves our king capturable in the
-//! **true** position it classifies the cause:
+//! belief status, and the wall-clock time of every belief update. For every
+//! move that leaves our king capturable in the **true** position it
+//! classifies the cause:
 //!
 //! * `belief-lost`   — the true state is not in P;
 //! * `avoidable`     — some legal move was safe in **every** state of P
@@ -29,7 +35,8 @@ use fow_agents::{make_agent, Agent};
 use fow_belief::eval as beval;
 use fow_core::{Color, Game, Move};
 use fow_engine::{mix_seed, EngineConfig, Limits};
-use rayon::prelude::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 #[derive(Default, Clone)]
 struct Acc {
@@ -53,6 +60,19 @@ struct Acc {
     lost_by_kc: usize,
     losses: usize,
     by_status: BTreeMap<&'static str, (usize, usize)>,
+    /// Seconds of every belief update (opponent ply, own ply).
+    upd_opp: Vec<f64>,
+    upd_own: Vec<f64>,
+    /// Belief seconds per decision (updates since the previous decision).
+    per_decision: Vec<f64>,
+    search_secs: f64,
+    peak_mem: usize,
+    peak_len: usize,
+    resamples: u64,
+    replay_ok: u64,
+    replay_failed: u64,
+    constraint: u64,
+    rejuvenations: u64,
 }
 
 impl Acc {
@@ -81,10 +101,21 @@ impl Acc {
             e.0 += v.0;
             e.1 += v.1;
         }
+        self.upd_opp.extend_from_slice(&o.upd_opp);
+        self.upd_own.extend_from_slice(&o.upd_own);
+        self.per_decision.extend_from_slice(&o.per_decision);
+        self.search_secs += o.search_secs;
+        self.peak_mem = self.peak_mem.max(o.peak_mem);
+        self.peak_len = self.peak_len.max(o.peak_len);
+        self.resamples += o.resamples;
+        self.replay_ok += o.replay_ok;
+        self.replay_failed += o.replay_failed;
+        self.constraint += o.constraint;
+        self.rejuvenations += o.rejuvenations;
     }
 }
 
-fn play(spec: &str, opp: &str, g: usize, seed: u64) -> Acc {
+fn play(spec: &str, opp: &str, g: usize, seed: u64, max_plies: u32) -> Acc {
     let s = mix_seed(seed, g as u64);
     let me = if g.is_multiple_of(2) {
         Color::White
@@ -96,20 +127,40 @@ fn play(spec: &str, opp: &str, g: usize, seed: u64) -> Acc {
     let mut other: Box<dyn Agent> = make_agent(opp).expect("opponent spec");
     agent.new_game(me, mix_seed(s, 1));
     other.new_game(!me, mix_seed(s, 2));
-    let mut game = Game::new().with_max_plies(400);
-    agent.observe(&game.observation(me));
-    other.observe(&game.observation(!me));
+    let mut game = Game::new().with_max_plies(max_plies);
     let mut acc = Acc {
         games: 1,
         ..Acc::default()
     };
+    let mut pending = 0.0f64;
+    let observe = |agent: &mut SearchAgent, game: &Game, acc: &mut Acc, pending: &mut f64| {
+        let before = agent.tracker().belief().stats().updates;
+        agent.observe(&game.observation(me));
+        let st = agent.tracker().belief().stats();
+        if st.updates > before {
+            let dt = st.last_update_seconds;
+            *pending += dt;
+            if game.side_to_move() == me && game.ply() > 0 {
+                acc.upd_opp.push(dt);
+            } else {
+                acc.upd_own.push(dt);
+            }
+        }
+        acc.peak_mem = acc.peak_mem.max(st.memory_bytes);
+    };
+    observe(&mut agent, &game, &mut acc, &mut pending);
+    other.observe(&game.observation(!me));
     let limits = Limits::NONE;
     let mut last_was_kc = false;
     while !game.is_over() {
         let c = game.side_to_move();
         let m: Move = if c == me {
+            acc.per_decision.push(pending);
+            pending = 0.0;
             let truth = game.position().clone();
+            let t = std::time::Instant::now();
             let m = agent.choose_move(&limits);
+            acc.search_secs += t.elapsed().as_secs_f64();
             let b = agent.tracker().belief();
             let st = fow_agents::common::status_str(b.status());
             acc.decisions += 1;
@@ -170,12 +221,19 @@ fn play(spec: &str, opp: &str, g: usize, seed: u64) -> Acc {
             other.choose_move(&limits)
         };
         game.push(m).unwrap();
-        agent.observe(&game.observation(me));
+        observe(&mut agent, &game, &mut acc, &mut pending);
         other.observe(&game.observation(!me));
         if c != me && game.is_over() && last_was_kc {
             acc.lost_by_kc += 1;
         }
     }
+    let st = agent.tracker().belief().stats();
+    acc.peak_len = st.peak_len;
+    acc.resamples = st.resamples;
+    acc.replay_ok = st.replay_recoveries;
+    acc.replay_failed = st.failed_replays;
+    acc.constraint = st.constraint_recoveries;
+    acc.rejuvenations = st.rejuvenations;
     let sc = game.outcome().unwrap().score_for(me) as f64;
     acc.wins += sc;
     if sc < 0.25 {
@@ -184,12 +242,36 @@ fn play(spec: &str, opp: &str, g: usize, seed: u64) -> Acc {
     acc
 }
 
+fn pctl(v: &mut [f64], q: f64) -> f64 {
+    if v.is_empty() {
+        return f64::NAN;
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    v[((v.len() - 1) as f64 * q).round() as usize]
+}
+
+fn ms_line(name: &str, v: &[f64]) -> String {
+    let mut v = v.to_vec();
+    let mean = v.iter().sum::<f64>() / v.len().max(1) as f64;
+    format!(
+        "{name:<22} n={:>6}  mean {:>8.2} ms  p50 {:>8.2}  p95 {:>8.2}  max {:>9.1}",
+        v.len(),
+        mean * 1e3,
+        pctl(&mut v, 0.5) * 1e3,
+        pctl(&mut v, 0.95) * 1e3,
+        pctl(&mut v, 1.0) * 1e3
+    )
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut spec = "search".to_string();
     let mut opp = "bayes".to_string();
     let mut games = 40usize;
     let mut seed = 7u64;
+    let mut threads = 3usize;
+    let mut belief_threads = 1usize;
+    let mut max_plies = 400u32;
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -198,26 +280,52 @@ fn main() {
             "--opponent" => opp = v,
             "--games" => games = v.parse().unwrap(),
             "--seed" => seed = v.parse().unwrap(),
+            "--threads" => threads = v.parse().unwrap(),
+            "--belief-threads" => belief_threads = v.parse().unwrap(),
+            "--max-plies" => max_plies = v.parse().unwrap(),
             a => panic!("unknown argument {a}"),
         }
         i += 2;
     }
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap();
-    let accs: Vec<Acc> = pool.install(|| {
-        (0..games)
-            .into_par_iter()
-            .map(|g| play(&spec, &opp, g, seed))
-            .collect()
+    let t0 = std::time::Instant::now();
+    // `threads` plain worker threads, each with a private rayon pool of
+    // `belief_threads` for the belief updates of its games (a rayon pool
+    // per game called from another pool's worker would let that worker
+    // start further games while waiting, oversubscribing the machine).
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<Acc>>> = (0..games).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|sc| {
+        for _ in 0..threads.clamp(1, games.max(1)) {
+            sc.spawn(|| {
+                let inner = rayon::ThreadPoolBuilder::new()
+                    .num_threads(belief_threads.max(1))
+                    .build()
+                    .unwrap();
+                loop {
+                    let g = next.fetch_add(1, Ordering::Relaxed);
+                    if g >= games {
+                        break;
+                    }
+                    let acc = inner.install(|| play(&spec, &opp, g, seed, max_plies));
+                    *slots[g].lock().unwrap() = Some(acc);
+                }
+            });
+        }
     });
+    let accs: Vec<Acc> = slots
+        .into_iter()
+        .map(|m| m.into_inner().unwrap().expect("every game played"))
+        .collect();
     let mut a = Acc::default();
     for x in &accs {
         a.add(x);
     }
     let pc = |x: usize, n: usize| 100.0 * x as f64 / n.max(1) as f64;
-    println!("diagnose: {spec} vs {opp}, {games} games (colours alternate), seed {seed}");
+    println!(
+        "diagnose: {spec} vs {opp}, {games} games (colours alternate), seed {seed}, \
+         {threads} game threads x {belief_threads} belief threads, {:.0} s",
+        t0.elapsed().as_secs_f64()
+    );
     println!(
         "score {:.1}%  losses {}  ... of which right after our king-capturable move {}",
         100.0 * a.wins / a.games as f64,
@@ -225,12 +333,13 @@ fn main() {
         a.lost_by_kc
     );
     println!(
-        "decisions {}: belief exact {:.1}% / sampled {:.1}% / approx {:.1}%; mean |P| {:.0}",
+        "decisions {}: belief exact {:.1}% / sampled {:.1}% / approx {:.1}%; mean |P| {:.0}; peak |P| {}",
         a.decisions,
         pc(a.exact, a.decisions),
         pc(a.sampled, a.decisions),
         pc(a.approx, a.decisions),
-        a.len_sum / a.decisions.max(1) as f64
+        a.len_sum / a.decisions.max(1) as f64,
+        a.peak_len
     );
     println!(
         "true state in P {:.1}% of decisions; mean ln w(true) {:.2}; true state is the MAP state {:.1}%",
@@ -265,4 +374,18 @@ fn main() {
             pc(*kc, *n)
         );
     }
+    println!("{}", ms_line("belief update (opp)", &a.upd_opp));
+    println!("{}", ms_line("belief update (own)", &a.upd_own));
+    println!("{}", ms_line("belief per decision", &a.per_decision));
+    println!(
+        "search {:.2} ms/decision; belief memory peak {:.1} MB; per game: resamples {:.1}, \
+         replays ok/failed {:.2}/{:.2}, rejuvenations {:.2}, constraint recoveries {:.2}",
+        a.search_secs * 1e3 / a.decisions.max(1) as f64,
+        a.peak_mem as f64 / 1e6,
+        a.resamples as f64 / a.games.max(1) as f64,
+        a.replay_ok as f64 / a.games.max(1) as f64,
+        a.replay_failed as f64 / a.games.max(1) as f64,
+        a.rejuvenations as f64 / a.games.max(1) as f64,
+        a.constraint as f64 / a.games.max(1) as f64,
+    );
 }

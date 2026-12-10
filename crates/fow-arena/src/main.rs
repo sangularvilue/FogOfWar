@@ -21,15 +21,16 @@ use fow_engine::{Limits, Spec};
 
 use json::Json;
 use runner::{
-    agent_seed, pairing_jobs, play_game, reason_index, result_str, run_jobs, summarize, GameRecord,
-    PairingSummary, SideAgg, REASONS,
+    agent_seed, pairing_jobs, play_game, reason_index, result_str, run_jobs_with, summarize,
+    GameRecord, PairingSummary, SideAgg, REASONS,
 };
 use stats::{bradley_terry, Wdl};
 
 const USAGE: &str = "\
 usage: fow-arena <command> [args]
 
-  match <specA> <specB> [--games N] [--seed S] [--threads T] [--max-plies P]
+  match <specA> <specB> [--games N] [--seed S] [--threads T] [--inner-threads I]
+                        [--max-plies P]
                         [--nodes N] [--depth D] [--time-ms T] [--out FILE]
       colour-balanced match (games in colour-swapped pairs with the same seed)
   roundrobin <spec1> <spec2> ... [same options as match]
@@ -42,7 +43,9 @@ usage: fow-arena <command> [args]
   list
       engines and their parameters
 
-defaults: --games 100 --seed 1 --threads <cores> --max-plies 400";
+defaults: --games 100 --seed 1 --threads <cores> --inner-threads 0 --max-plies 400
+(--inner-threads I: private pool of I threads per game thread for the agents'
+ internal parallel work, e.g. belief updates; 0 = one shared pool)";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -141,13 +144,14 @@ impl Opts {
 }
 
 const MATCH_FLAGS: &[&str] = &[
-    "games", "seed", "threads", "max-plies", "nodes", "depth", "time-ms", "out",
+    "games", "seed", "threads", "inner-threads", "max-plies", "nodes", "depth", "time-ms", "out",
 ];
 
 struct RunCfg {
     games: usize,
     seed: u64,
     threads: usize,
+    inner_threads: usize,
     max_plies: u32,
     limits: Limits,
     out: Option<String>,
@@ -165,6 +169,7 @@ impl RunCfg {
             games,
             seed: opts.get("seed", 1)?,
             threads: opts.get("threads", cores)?,
+            inner_threads: opts.get("inner-threads", 0)?,
             max_plies: opts.get("max-plies", 400)?,
             limits: opts.limits()?,
             out: opts.opt("out")?,
@@ -365,7 +370,8 @@ fn cmd_match(opts: &Opts) -> Result<i32, String> {
     let names = validate(&specs)?;
     let jobs = pairing_jobs(0, 1, cfg.games, cfg.seed, 0);
     let t0 = Instant::now();
-    let recs = run_jobs(&specs, &jobs, cfg.threads, cfg.max_plies, &cfg.limits);
+    let recs =
+        run_jobs_with(&specs, &jobs, cfg.threads, cfg.inner_threads, cfg.max_plies, &cfg.limits);
     let secs = t0.elapsed().as_secs_f64();
     let refs: Vec<&GameRecord> = recs.iter().collect();
     let s = summarize(0, 1, &refs);
@@ -474,7 +480,8 @@ fn cmd_roundrobin(opts: &Opts) -> Result<i32, String> {
         .flat_map(|(k, &(i, j))| pairing_jobs(i, j, cfg.games, cfg.seed, k))
         .collect();
     let t0 = Instant::now();
-    let recs = run_jobs(&specs, &jobs, cfg.threads, cfg.max_plies, &cfg.limits);
+    let recs =
+        run_jobs_with(&specs, &jobs, cfg.threads, cfg.inner_threads, cfg.max_plies, &cfg.limits);
     let secs = t0.elapsed().as_secs_f64();
 
     let mut summaries = Vec::new();

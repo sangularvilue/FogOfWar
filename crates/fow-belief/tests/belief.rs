@@ -500,3 +500,264 @@ fn from_fen_start() {
         }
     }
 }
+
+/// Expansion of the belief's parents with the three strategies of
+/// [`ExpandCtx`]: `fast` (exact move-level decisions from the parent's
+/// sensitivity set, the default), the per-move prefilter without it, and
+/// the naive build-every-child check. All three must produce the same
+/// entries (keys, parents, moves, weight bits).
+fn compare_strategies(parents: &[Position], pw: &[f64], obs: &Observation) -> (u64, u64, u64) {
+    let uniform = UniformPrior;
+    let soft = PriorConfig::default().build();
+    let enemy = !obs.observer;
+    let kind = if parents
+        .iter()
+        .all(|p| p.occupancy(enemy).count_ones() <= 16)
+    {
+        KeyKind::Exact
+    } else {
+        KeyKind::Hash
+    };
+    let key = |b: &Batch| {
+        b.entries
+            .iter()
+            .map(|e| (e.a, e.b, e.k, e.w.to_bits()))
+            .collect::<Vec<_>>()
+    };
+    let (mut acc, mut rej, mut built) = (0, 0, 0);
+    for pr in [&uniform as &dyn fow_belief::MovePrior, soft.as_ref()] {
+        let mut runs = Vec::new();
+        for (fast, naive) in [(true, false), (false, false), (false, true)] {
+            let mut ctx = ExpandCtx::new(obs, pr);
+            ctx.key_kind = kind;
+            ctx.fast = fast;
+            ctx.naive = naive;
+            let mut b = Batch::default();
+            ctx.expand_slice(parents, pw, 0, &mut b);
+            runs.push(b);
+        }
+        assert_eq!(
+            key(&runs[0]),
+            key(&runs[1]),
+            "fast vs prefilter, ply {}",
+            obs.ply
+        );
+        assert_eq!(
+            key(&runs[0]),
+            key(&runs[2]),
+            "fast vs naive, ply {}",
+            obs.ply
+        );
+        assert_eq!(runs[0].counts.consistent, runs[2].counts.consistent);
+        assert!(runs[0].counts.built <= runs[1].counts.built);
+        assert!(runs[1].counts.built <= runs[2].counts.built);
+        acc += runs[0].counts.fast_accepted;
+        rej += runs[0].counts.fast_rejected;
+        built += runs[0].counts.built;
+    }
+    (acc, rej, built)
+}
+
+/// The fast path is exact on positions with castling rights, en-passant
+/// chances, promotions, many sliders and (last FEN) more than 16 enemy
+/// pieces (hash keys), from both sides' views.
+#[test]
+fn fast_path_matches_full_check_on_diverse_positions() {
+    let fens = [
+        "r3k2r/pppq1ppp/2n2n2/3pp3/3PP3/2N2N2/PPPQ1PPP/R3K2R w KQkq - 0 8",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1",
+        "4k3/PPP5/8/8/8/8/5ppp/4K3 w - - 0 1",
+        "4k3/2p1p3/8/3P1P2/8/8/8/4K3 b - - 0 1",
+        "rnbqkbnr/pp1p1ppp/8/2pPp3/8/8/PPP1PPPP/RNBQKBNR w KQkq e6 0 3",
+        "rnbqkbnr/pppppppp/pp6/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    ];
+    let (mut acc, mut rej, mut built, mut compared) = (0, 0, 0, 0);
+    for (fi, fen) in fens.iter().enumerate() {
+        for seed in 0..4u64 {
+            let start = Position::from_fen(fen).unwrap();
+            let me = if seed % 2 == 0 {
+                Color::White
+            } else {
+                Color::Black
+            };
+            let mut game = Game::from_fen(fen).unwrap().with_max_plies(50);
+            let mut rng = Rng::new(seed * 31 + fi as u64);
+            let mut b = Belief::from_start_position(me, start, cfg(20_000));
+            b.update(&game.observation(me));
+            let mover = if seed < 2 {
+                Mover::Random
+            } else {
+                Mover::SemiGreedy
+            };
+            while !game.is_over() {
+                let side = game.side_to_move();
+                let m = pick(&game.observation(side), mover, &mut rng);
+                let parents: Vec<Position> = b.states().to_vec();
+                let pw: Vec<f64> = b.weights().to_vec();
+                game.push(m).unwrap();
+                let obs = game.observation(me);
+                if side != me && !parents.is_empty() {
+                    let (a, r, n) = compare_strategies(&parents, &pw, &obs);
+                    acc += a;
+                    rej += r;
+                    built += n;
+                    compared += 1;
+                }
+                b.update(&obs);
+                if b.is_exact() {
+                    assert!(eval::contains(&b, game.position()), "{fen} seed {seed}");
+                }
+            }
+        }
+    }
+    assert!(compared > 100, "{compared}");
+    assert!(acc > 0 && rej > 0 && built > 0, "{acc} {rej} {built}");
+}
+
+/// Belief options of the "rich" configuration: delayed resampling,
+/// lookback regrowth and replays.
+fn rich_cfgs() -> Vec<BeliefConfig> {
+    vec![
+        BeliefConfig {
+            max_states: 300,
+            max_parents: Some(100),
+            lookback: 2,
+            replay_attempts: 1,
+            max_total_replays: 2,
+            recovery_samples: 64,
+            ..BeliefConfig::default()
+        },
+        BeliefConfig {
+            max_states: 40,
+            lookback: 3,
+            lookback_parents: Some(40),
+            lookback_states: Some(200),
+            max_total_lookbacks: 20,
+            recovery_samples: 32,
+            ..BeliefConfig::default()
+        },
+        BeliefConfig {
+            max_states: 2_000,
+            max_parents: Some(500),
+            lookback: 1,
+            ..BeliefConfig::default()
+        },
+    ]
+}
+
+/// With the optional features on, P is never empty, every state is
+/// consistent with the latest observation, |P| respects the cap, and an
+/// exact belief contains the truth. The features are exercised.
+#[test]
+fn rich_options_nonempty_consistent_and_exact_contains_truth() {
+    let mut rejuvenations = 0;
+    let mut tried = 0;
+    let mut constraint = 0;
+    for (ci, c) in rich_cfgs().into_iter().enumerate() {
+        for seed in 0..8u64 {
+            let mover = if seed % 2 == 0 {
+                Mover::Random
+            } else {
+                Mover::SemiGreedy
+            };
+            let mut last: Option<[Belief; 2]> = None;
+            play(
+                900 + seed + 100 * ci as u64,
+                mover,
+                &c,
+                120,
+                |game, beliefs| {
+                    for b in beliefs {
+                        if game.is_over() {
+                            continue;
+                        }
+                        let obs = game.observation(b.me());
+                        assert!(
+                            !b.is_empty(),
+                            "empty P at ply {} ({:?})",
+                            game.ply(),
+                            b.stats()
+                        );
+                        assert!(b.len() <= c.max_states.max(c.recovery_samples));
+                        assert_consistent(b, &obs);
+                        if b.is_exact() {
+                            assert!(eval::contains(b, game.position()));
+                        }
+                    }
+                    last = Some(beliefs.clone());
+                },
+            );
+            for b in last.unwrap().iter() {
+                let st = b.stats();
+                rejuvenations += st.rejuvenations;
+                tried += st.rejuvenations + st.failed_rejuvenations;
+                constraint += st.constraint_recoveries;
+            }
+        }
+    }
+    assert!(tried > 0 && rejuvenations > 0, "lookback never exercised");
+    assert!(constraint > 0, "constraint recovery never exercised");
+}
+
+/// The optional features are deterministic: identical streams give
+/// bit-identical beliefs for 1 vs 4 threads and the sequential path.
+#[test]
+fn rich_options_deterministic_across_thread_counts() {
+    for seed in [3u64, 8, 21] {
+        let mut game = Game::new().with_max_plies(80);
+        let mut rng = Rng::new(seed);
+        let mut streams: [Vec<Observation>; 2] = [vec![], vec![]];
+        for c in Color::ALL {
+            streams[c.index()].push(game.observation(c));
+        }
+        while !game.is_over() {
+            let side = game.side_to_move();
+            let mover = if seed % 2 == 0 {
+                Mover::Random
+            } else {
+                Mover::SemiGreedy
+            };
+            let m = pick(&game.observation(side), mover, &mut rng);
+            game.push(m).unwrap();
+            for c in Color::ALL {
+                streams[c.index()].push(game.observation(c));
+            }
+        }
+        let pool1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let pool4 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        for base in rich_cfgs() {
+            let c = BeliefConfig {
+                seed: 77 + seed,
+                parallel_threshold: 1,
+                ..base
+            };
+            for me in Color::ALL {
+                let s = &streams[me.index()];
+                let a = pool1.install(|| run_stream(s, me, &c));
+                let b = pool4.install(|| run_stream(s, me, &c));
+                let seq = run_stream(
+                    s,
+                    me,
+                    &BeliefConfig {
+                        parallel_threshold: usize::MAX,
+                        ..c.clone()
+                    },
+                );
+                let fa = fingerprint(&a);
+                assert_eq!(fa, fingerprint(&b), "1 vs 4 threads, seed {seed}");
+                assert_eq!(fa, fingerprint(&seq), "sequential, seed {seed}");
+                let (sa, sb) = (a.stats(), b.stats());
+                assert_eq!(sa.resamples, sb.resamples);
+                assert_eq!(sa.rejuvenations, sb.rejuvenations);
+                assert_eq!(sa.constraint_recoveries, sb.constraint_recoveries);
+            }
+        }
+    }
+}

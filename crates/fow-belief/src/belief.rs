@@ -1,5 +1,6 @@
 //! The belief tracker: [`Belief`].
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
@@ -22,8 +23,13 @@ const CHUNK: usize = 256;
 /// Parents per sequential "super chunk"; after each one the accumulated
 /// children may be compacted (merged / resampled) to bound memory.
 const SUPER_CHUNK: usize = 1 << 15;
+/// Seed variants of lookback regrowths (replays use 1, 2, ...).
+const LOOKBACK_EPOCH: u64 = 1 << 32;
 
 /// Configuration of a [`Belief`].
+///
+/// Every option added after the first release defaults to "off", so the
+/// default configuration behaves exactly as it always did.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BeliefConfig {
     /// Cap on |P|. When an update produces more states, P is resampled
@@ -38,6 +44,12 @@ pub struct BeliefConfig {
     /// Optional count-based compute guard: before an opponent-ply expansion,
     /// parents beyond this many are resampled away (unbiased). `None` = no
     /// guard beyond `max_states`. Never depends on wall-clock time.
+    ///
+    /// With `max_parents < max_states` the cap is applied *after* our own
+    /// move's observation has filtered the set ("delayed resampling"): the
+    /// children of an expansion are kept (up to `max_states`), our next
+    /// observation removes the inconsistent ones for free, and only then
+    /// are the parents of the next expansion resampled.
     pub max_parents: Option<usize>,
     /// Replays (of the stored observation history with a new seed) tried
     /// per recovery event when a *sampled* belief becomes empty. Nothing is
@@ -55,6 +67,28 @@ pub struct BeliefConfig {
     /// Minimum number of parents for parallel expansion. Only affects speed,
     /// never results.
     pub parallel_threshold: usize,
+    /// **Lookback regrowth** (0 = off, the default): number of snapshots
+    /// kept. A snapshot is the state set right before an opponent-ply
+    /// expansion that resampled (after our own move's filter, before the
+    /// `max_parents` cap); the truth leaves a sampled P only at a
+    /// resampling, so the last `lookback` resamplings can be undone. When
+    /// P becomes empty, P is regrown from the newest snapshot, re-running
+    /// the stored observations with a new seed and the caps
+    /// [`Self::lookback_parents`] / [`Self::lookback_states`]; with the
+    /// future observations known, each over-cap set is resampled only after
+    /// the next own-move observation has filtered it. If that regrowth
+    /// empties too, the next older snapshot is tried. Tried before replays
+    /// and constraint sampling. A regrowth from a snapshot that was exact
+    /// whose caps are never hit is exact again. Memory: up to `lookback`
+    /// sets of ≤ `max_states` states.
+    pub lookback: usize,
+    /// Parent cap during a regrowth (`None` = `max_states`).
+    pub lookback_parents: Option<usize>,
+    /// Cap on the children of a regrowth expansion while the next own-move
+    /// observation is still to be applied (`None` = 2 × `max_states`).
+    pub lookback_states: Option<usize>,
+    /// Total regrowth budget per game.
+    pub max_total_lookbacks: u32,
 }
 
 impl Default for BeliefConfig {
@@ -70,6 +104,10 @@ impl Default for BeliefConfig {
             recovery_samples: 1024,
             recovery_attempts: 100_000,
             parallel_threshold: 512,
+            lookback: 0,
+            lookback_parents: None,
+            lookback_states: None,
+            max_total_lookbacks: 8,
         }
     }
 }
@@ -80,6 +118,16 @@ impl BeliefConfig {
         self.resample_to
             .unwrap_or(self.max_states / 2)
             .clamp(1, self.max_states.max(1))
+    }
+
+    /// Resampling target for a cap other than `max_states` (same ratio).
+    fn target_for(&self, cap: usize) -> usize {
+        let cap = cap.max(1);
+        if cap == self.max_states.max(1) {
+            return self.resample_target();
+        }
+        let t = self.resample_target() as u128 * cap as u128 / self.max_states.max(1) as u128;
+        (t as usize).clamp(1, cap)
     }
 }
 
@@ -115,6 +163,10 @@ pub struct BeliefStats {
     pub failed_replays: u64,
     /// Recoveries by constraint sampling.
     pub constraint_recoveries: u64,
+    /// Recoveries by regrowing from a recent snapshot (lookback).
+    pub rejuvenations: u64,
+    /// Lookback regrowths that also ended empty.
+    pub failed_rejuvenations: u64,
     /// Observations that skipped plies (handled by constraint sampling).
     pub gaps: u64,
     /// Work of the last opponent-ply expansion.
@@ -131,7 +183,8 @@ pub struct BeliefStats {
     pub total_update_seconds: f64,
     /// `size_of::<Position>() + size_of::<f64>()`.
     pub bytes_per_state: usize,
-    /// Approximate heap bytes of the state and weight vectors.
+    /// Approximate heap bytes of the state and weight vectors (current set,
+    /// replay checkpoint and lookback snapshots).
     pub memory_bytes: usize,
 }
 
@@ -166,14 +219,18 @@ struct Core {
     weights: Vec<f64>,
     status: BeliefStatus,
     ply: u32,
-    /// Seed variant (0 = original run, r = r-th replay).
+    /// Seed variant (0 = original run, r = r-th replay, ...).
     epoch: u64,
-    /// Resampling events in this core (part of the resampling seed).
+    /// Resampling events of this lineage (part of the resampling seed).
     resample_events: u64,
+    /// Resampling events performed by this core object (statistics).
+    events_done: u64,
     /// The last exact state set, saved when the first resampling happened.
     /// Nothing before that point is random, so replaying from here is
     /// bit-identical to replaying the whole history from the start.
     checkpoint: Option<Arc<Checkpoint>>,
+    /// Lookback snapshots, oldest first (at most `cfg.lookback`).
+    snapshots: VecDeque<Arc<Snapshot>>,
     /// Wall-clock seconds of the last expansion / merge (informational).
     times: PhaseTimes,
 }
@@ -183,6 +240,19 @@ struct Checkpoint {
     states: Vec<Position>,
     weights: Vec<f64>,
     ply: u32,
+}
+
+/// A state set right before an opponent-ply expansion that resampled
+/// (lookback).
+struct Snapshot {
+    states: Vec<Position>,
+    weights: Vec<f64>,
+    ply: u32,
+    status: BeliefStatus,
+    /// History index of the opponent observation that was expanded next.
+    next_obs: usize,
+    /// `Core::resample_events` when taken.
+    resample_events: u64,
 }
 
 /// Wall-clock breakdown of the last opponent-ply update (informational
@@ -216,6 +286,27 @@ enum ObsKind {
     Gap,
 }
 
+/// Caps of one step.
+#[derive(Copy, Clone, Debug)]
+struct Caps {
+    /// Parent cap of an opponent-ply expansion.
+    parents: Option<usize>,
+    /// Cap on the merged children of an expansion.
+    children: usize,
+    /// Cap applied after the step (regrowth: after the own-move filter).
+    after: Option<usize>,
+}
+
+impl Caps {
+    fn normal(cfg: &BeliefConfig) -> Caps {
+        Caps {
+            parents: cfg.max_parents,
+            children: cfg.max_states.max(1),
+            after: None,
+        }
+    }
+}
+
 /// Belief over the hidden full position, from one player's observations.
 ///
 /// See the crate documentation for the update semantics. All results are
@@ -231,8 +322,9 @@ pub struct Belief {
     tracker: Tracker,
     history: Vec<Observation>,
     replays_used: u32,
+    lookbacks_used: u32,
     recovery_events: u64,
-    /// Resampling events of cores discarded by replays.
+    /// Resampling events of cores that were replaced or discarded.
     retired_resamples: u64,
     stats: BeliefStats,
 }
@@ -278,6 +370,7 @@ impl Belief {
             tracker,
             history: Vec::new(),
             replays_used: 0,
+            lookbacks_used: 0,
             recovery_events: 0,
             retired_resamples: 0,
             stats: BeliefStats::default(),
@@ -313,11 +406,19 @@ impl Belief {
             },
         );
         self.history.push(obs.clone());
+        let pos = self.history.len() - 1;
 
         let mut counts = None;
-        let result = self
-            .core
-            .step(kind, obs, &self.cfg, self.prior.as_ref(), &mut counts);
+        let caps = Caps::normal(&self.cfg);
+        let result = self.core.step(
+            kind,
+            obs,
+            &self.cfg,
+            self.prior.as_ref(),
+            &mut counts,
+            caps,
+            pos,
+        );
         if let Some(c) = counts {
             self.stats.last_expand = c;
             self.stats.total_expand.add(&c);
@@ -356,15 +457,28 @@ impl Belief {
         s.status = self.core.status;
         s.ply = self.core.ply;
         s.peak_len = s.peak_len.max(s.len);
-        s.bytes_per_state = std::mem::size_of::<Position>() + std::mem::size_of::<f64>();
-        s.memory_bytes = self.core.states.capacity() * std::mem::size_of::<Position>()
-            + self.core.weights.capacity() * std::mem::size_of::<f64>();
-        s.resamples = self.retired_resamples + self.core.resample_events;
+        let per = std::mem::size_of::<Position>() + std::mem::size_of::<f64>();
+        s.bytes_per_state = per;
+        let set_bytes = |n_states: usize, n_weights: usize| {
+            n_states * std::mem::size_of::<Position>() + n_weights * std::mem::size_of::<f64>()
+        };
+        let mut mem = set_bytes(self.core.states.capacity(), self.core.weights.capacity());
+        if let Some(cp) = &self.core.checkpoint {
+            mem += set_bytes(cp.states.capacity(), cp.weights.capacity());
+        }
+        for sn in &self.core.snapshots {
+            mem += set_bytes(sn.states.capacity(), sn.weights.capacity());
+        }
+        s.memory_bytes = mem;
+        s.resamples = self.retired_resamples + self.core.events_done;
     }
 
     /// Recovery from an empty P (game not over).
     fn recover(&mut self, obs: &Observation) {
         self.recovery_events += 1;
+        if self.lookback_recovery() {
+            return;
+        }
         if self.core.status == BeliefStatus::Sampled {
             let mut tries = 0;
             while tries < self.cfg.replay_attempts && self.replays_used < self.cfg.max_total_replays
@@ -372,14 +486,18 @@ impl Belief {
                 tries += 1;
                 self.replays_used += 1;
                 let epoch = self.replays_used as u64;
-                match self.replay(epoch) {
+                let (core, events) = self.replay(epoch);
+                match core {
                     Some(core) => {
-                        self.retired_resamples += self.core.resample_events;
+                        self.retired_resamples += self.core.events_done;
                         self.core = core;
                         self.stats.replay_recoveries += 1;
                         return;
                     }
-                    None => self.stats.failed_replays += 1,
+                    None => {
+                        self.retired_resamples += events;
+                        self.stats.failed_replays += 1
+                    }
                 }
             }
         }
@@ -387,45 +505,149 @@ impl Belief {
     }
 
     /// Re-runs the whole observation history from the start with seed
-    /// variant `epoch`.
-    fn replay(&self, epoch: u64) -> Option<Core> {
+    /// variant `epoch`. Returns the new core (if non-empty) and the number
+    /// of resampling events performed.
+    fn replay(&self, epoch: u64) -> (Option<Core>, u64) {
         let (mut core, after) = match &self.core.checkpoint {
             Some(cp) => (Core::from_checkpoint(cp, epoch), Some(cp.ply)),
             None => (Core::new(self.start.clone(), epoch), None),
         };
         let mut scratch = None;
-        for obs in &self.history {
+        let caps = Caps::normal(&self.cfg);
+        for (i, obs) in self.history.iter().enumerate() {
             if after.is_some_and(|p| obs.ply <= p) {
                 continue;
             }
             let kind = classify(core.ply, obs);
-            core.step(kind, obs, &self.cfg, self.prior.as_ref(), &mut scratch)
-                .ok()?;
+            if core
+                .step(
+                    kind,
+                    obs,
+                    &self.cfg,
+                    self.prior.as_ref(),
+                    &mut scratch,
+                    caps,
+                    i,
+                )
+                .is_err()
+            {
+                return (None, core.events_done);
+            }
         }
-        Some(core)
+        (Some(core), 0)
+    }
+
+    /// Lookback recovery: regrows P from the newest snapshot after which a
+    /// resampling happened (then older ones), within the per-game budget.
+    fn lookback_recovery(&mut self) -> bool {
+        if self.cfg.lookback == 0 {
+            return false;
+        }
+        let candidates: Vec<Arc<Snapshot>> = self
+            .core
+            .snapshots
+            .iter()
+            .rev()
+            .filter(|s| s.resample_events < self.core.resample_events)
+            .cloned()
+            .collect();
+        for snap in candidates {
+            if self.lookbacks_used >= self.cfg.max_total_lookbacks {
+                break;
+            }
+            self.lookbacks_used += 1;
+            let epoch = LOOKBACK_EPOCH + self.lookbacks_used as u64;
+            let (core, events) = self.regrow(&snap, epoch);
+            match core {
+                Some(core) => {
+                    self.retired_resamples += self.core.events_done;
+                    self.core = core;
+                    self.stats.rejuvenations += 1;
+                    return true;
+                }
+                None => {
+                    self.retired_resamples += events;
+                    self.stats.failed_rejuvenations += 1;
+                }
+            }
+        }
+        false
+    }
+
+    /// Regrows P from `snap` through the stored observations with seed
+    /// variant `epoch` and the lookback caps.
+    fn regrow(&self, snap: &Arc<Snapshot>, epoch: u64) -> (Option<Core>, u64) {
+        let older: VecDeque<Arc<Snapshot>> = self
+            .core
+            .snapshots
+            .iter()
+            .take_while(|s| !Arc::ptr_eq(s, snap))
+            .cloned()
+            .collect();
+        let cfg = &self.cfg;
+        let mut core = Core::from_snapshot(snap, epoch, older, self.core.checkpoint.clone());
+        let parents = cfg.lookback_parents.unwrap_or(cfg.max_states).max(1);
+        let wide = cfg
+            .lookback_states
+            .unwrap_or(cfg.max_states.saturating_mul(2))
+            .max(cfg.max_states.max(1));
+        let mut scratch = None;
+        let n = self.history.len();
+        for i in snap.next_obs..n {
+            let obs = &self.history[i];
+            let kind = classify(core.ply, obs);
+            let next_is_own = self
+                .history
+                .get(i + 1)
+                .is_some_and(|o| o.ply == obs.ply + 1 && o.last_own_move.is_some());
+            let caps = Caps {
+                parents: Some(parents),
+                children: if next_is_own {
+                    wide
+                } else {
+                    cfg.max_states.max(1)
+                },
+                after: (!next_is_own).then_some(cfg.max_states.max(1)),
+            };
+            if core
+                .step(kind, obs, cfg, self.prior.as_ref(), &mut scratch, caps, i)
+                .is_err()
+            {
+                return (None, core.events_done);
+            }
+        }
+        (Some(core), 0)
     }
 
     fn constraint_recovery(&mut self, obs: &Observation) {
         self.recovery_events += 1;
+        self.stats.constraint_recoveries += 1;
         let seed = mix_seed(&[self.cfg.seed, 0xC0 ^ self.recovery_events, obs.ply as u64]);
-        let sampler = ConstraintSampler {
+        let states = self.sampler(obs, &self.tracker, seed).run();
+        let n = states.len();
+        self.core.states = states;
+        self.core.weights = vec![1.0 / n.max(1) as f64; n];
+        self.core.status = BeliefStatus::Approximate;
+        self.core.ply = obs.ply;
+    }
+
+    fn sampler<'a>(
+        &'a self,
+        obs: &'a Observation,
+        tracker: &'a Tracker,
+        seed: u64,
+    ) -> ConstraintSampler<'a> {
+        ConstraintSampler {
             obs,
             start: &self.start,
-            tracker: &self.tracker,
+            tracker,
             samples: self
                 .cfg
                 .recovery_samples
                 .clamp(1, self.cfg.max_states.max(1)),
             attempts: self.cfg.recovery_attempts.max(1),
             seed,
-        };
-        let states = sampler.run();
-        let n = states.len();
-        self.core.states = states;
-        self.core.weights = vec![1.0 / n.max(1) as f64; n];
-        self.core.status = BeliefStatus::Approximate;
-        self.core.ply = obs.ply;
-        self.stats.constraint_recoveries += 1;
+        }
     }
 
     // ----- accessors -----
@@ -596,7 +818,9 @@ impl Core {
             ply: 0,
             epoch,
             resample_events: 0,
+            events_done: 0,
             checkpoint: None,
+            snapshots: VecDeque::new(),
             times: PhaseTimes::default(),
         }
     }
@@ -609,7 +833,31 @@ impl Core {
             ply: cp.ply,
             epoch,
             resample_events: 0,
+            events_done: 0,
             checkpoint: Some(cp.clone()),
+            snapshots: VecDeque::new(),
+            times: PhaseTimes::default(),
+        }
+    }
+
+    /// A core restarting from `snap` (whose expansion is re-run first;
+    /// `older` are the lineage's snapshots before it).
+    fn from_snapshot(
+        snap: &Arc<Snapshot>,
+        epoch: u64,
+        older: VecDeque<Arc<Snapshot>>,
+        checkpoint: Option<Arc<Checkpoint>>,
+    ) -> Self {
+        Core {
+            states: snap.states.clone(),
+            weights: snap.weights.clone(),
+            status: snap.status,
+            ply: snap.ply,
+            epoch,
+            resample_events: snap.resample_events,
+            events_done: 0,
+            checkpoint,
+            snapshots: older,
             times: PhaseTimes::default(),
         }
     }
@@ -622,6 +870,7 @@ impl Core {
 
     fn rng_for_resample(&mut self, cfg: &BeliefConfig) -> Rng {
         self.resample_events += 1;
+        self.events_done += 1;
         Rng::new(mix_seed(&[
             cfg.seed,
             self.epoch,
@@ -630,7 +879,20 @@ impl Core {
         ]))
     }
 
-    /// Resamples `(states, weights)` to at most `target` states.
+    /// Resampling picks for a materialised set.
+    fn picks_for(
+        &mut self,
+        weights: &[f64],
+        target: usize,
+        cfg: &BeliefConfig,
+    ) -> Vec<(usize, f64)> {
+        let mut rng = self.rng_for_resample(cfg);
+        self.mark_sampled();
+        resample(weights, target, &mut rng)
+    }
+
+    /// Resamples `(states, weights)` to at most `target` states (consumes
+    /// the set).
     fn resample_set(
         &mut self,
         states: Vec<Position>,
@@ -638,9 +900,7 @@ impl Core {
         target: usize,
         cfg: &BeliefConfig,
     ) -> (Vec<Position>, Vec<f64>) {
-        let mut rng = self.rng_for_resample(cfg);
-        let picks = resample(&weights, target, &mut rng);
-        self.mark_sampled();
+        let picks = self.picks_for(&weights, target, cfg);
         let mut out_s = Vec::with_capacity(picks.len());
         let mut out_w = Vec::with_capacity(picks.len());
         // `picks` is in increasing index order: move states out in one pass.
@@ -659,8 +919,24 @@ impl Core {
         (out_s, out_w)
     }
 
+    /// Like [`Self::resample_set`] but copies the picks, leaving the input
+    /// intact (for snapshots).
+    fn resample_copy(
+        &mut self,
+        states: &[Position],
+        weights: &[f64],
+        target: usize,
+        cfg: &BeliefConfig,
+    ) -> (Vec<Position>, Vec<f64>) {
+        let picks = self.picks_for(weights, target, cfg);
+        let s = picks.iter().map(|&(i, _)| states[i].clone()).collect();
+        let w = picks.iter().map(|&(_, w)| w).collect();
+        (s, w)
+    }
+
     /// Applies one observation. On error the state set is left empty or
-    /// unchanged (the caller recovers).
+    /// unchanged (the caller recovers). `pos` is the history index of `obs`.
+    #[allow(clippy::too_many_arguments)]
     fn step(
         &mut self,
         kind: ObsKind,
@@ -668,11 +944,13 @@ impl Core {
         cfg: &BeliefConfig,
         prior: &dyn MovePrior,
         counts: &mut Option<ExpandCounts>,
+        caps: Caps,
+        pos: usize,
     ) -> Result<(), StepError> {
         let me = obs.observer;
         let states = std::mem::take(&mut self.states);
         let weights = std::mem::take(&mut self.weights);
-        let (states, weights) = match kind {
+        let (mut states, mut weights) = match kind {
             ObsKind::Gap => {
                 self.states = states;
                 self.weights = weights;
@@ -696,9 +974,15 @@ impl Core {
             ObsKind::Opponent => {
                 let was_exact = self.status == BeliefStatus::Exact;
                 let keep = was_exact && cfg.replay_attempts > 0 && self.checkpoint.is_none();
+                let snap = cfg.lookback > 0;
+                let snap_events = self.resample_events;
+                let snap_status = self.status;
                 let (mut states, mut weights) = (states, weights);
                 let mut cp = None;
-                if let Some(mp) = cfg.max_parents {
+                // The uncapped set, kept for the snapshot when the parent
+                // cap resamples.
+                let mut kept_full: Option<(Vec<Position>, Vec<f64>)> = None;
+                if let Some(mp) = caps.parents {
                     if states.len() > mp.max(1) {
                         if keep {
                             cp = Some(Checkpoint {
@@ -707,24 +991,55 @@ impl Core {
                                 ply: self.ply,
                             });
                         }
-                        (states, weights) = self.resample_set(states, weights, mp.max(1), cfg);
+                        if snap {
+                            let (s, w) = self.resample_copy(&states, &weights, mp.max(1), cfg);
+                            kept_full = Some((states, weights));
+                            (states, weights) = (s, w);
+                        } else {
+                            (states, weights) = self.resample_set(states, weights, mp.max(1), cfg);
+                        }
                     }
                 }
-                let (s, w, c) = self.expand(&states, &weights, obs, cfg, prior);
+                let (s, w, c) = self.expand(&states, &weights, obs, cfg, prior, caps.children);
                 if keep && cp.is_none() && self.status != BeliefStatus::Exact {
+                    let (fs, fw) = match &kept_full {
+                        Some((fs, fw)) => (fs.clone(), fw.clone()),
+                        None => (states.clone(), weights.clone()),
+                    };
                     cp = Some(Checkpoint {
-                        states,
-                        weights,
+                        states: fs,
+                        weights: fw,
                         ply: self.ply,
                     });
                 }
                 if let Some(cp) = cp {
                     self.checkpoint = Some(Arc::new(cp));
                 }
+                // Only sets right before a resampling are worth keeping:
+                // the truth leaves P only when P is resampled.
+                if snap && self.resample_events > snap_events {
+                    let (fs, fw) = kept_full.unwrap_or((states, weights));
+                    self.snapshots.push_back(Arc::new(Snapshot {
+                        states: fs,
+                        weights: fw,
+                        ply: self.ply,
+                        status: snap_status,
+                        next_obs: pos,
+                        resample_events: snap_events,
+                    }));
+                    while self.snapshots.len() > cfg.lookback {
+                        self.snapshots.pop_front();
+                    }
+                }
                 *counts = Some(c);
                 (s, w)
             }
         };
+        if let Some(cap) = caps.after {
+            if states.len() > cap {
+                (states, weights) = self.resample_set(states, weights, cfg.target_for(cap), cfg);
+            }
+        }
         self.ply = obs.ply;
         self.states = states;
         self.weights = weights;
@@ -738,7 +1053,7 @@ impl Core {
     }
 
     /// Opponent-ply expansion with transposition merging, memory-bounded
-    /// compaction and the `max_states` cap.
+    /// compaction and the cap `max_states` on the merged children.
     ///
     /// Children are kept as compact entries. If more than
     /// `compaction_limit` entries accumulate, they are merged into a
@@ -752,6 +1067,7 @@ impl Core {
         obs: &Observation,
         cfg: &BeliefConfig,
         prior: &dyn MovePrior,
+        max_states: usize,
     ) -> (Vec<Position>, Vec<f64>, ExpandCounts) {
         let mut ctx = ExpandCtx::new(obs, prior);
         let enemy = !obs.observer;
@@ -773,7 +1089,7 @@ impl Core {
         let mut parts: Vec<Vec<Entry>> = vec![Vec::new()];
         let mut n_entries = 0usize;
         let mut counts = ExpandCounts::default();
-        let max_states = cfg.max_states.max(1);
+        let max_states = max_states.max(1);
         let compaction_limit = (8 * max_states).max(1 << 22);
         let mut base = 0usize;
         let mut t_merge = 0.0;
@@ -808,7 +1124,7 @@ impl Core {
             if n_entries > compaction_limit {
                 let tm = Instant::now();
                 let all = std::mem::take(&mut parts);
-                let (s, w) = self.merge_and_cap(all, parents, &pool, kind, cfg);
+                let (s, w) = self.merge_and_cap(all, parents, &pool, kind, cfg, max_states);
                 parts = vec![crate::key::pool_entries(&s, &w, kind, enemy)];
                 n_entries = s.len();
                 pool = s;
@@ -816,7 +1132,7 @@ impl Core {
             }
         }
         let tm = Instant::now();
-        let (s, w) = self.merge_and_cap(parts, parents, &pool, kind, cfg);
+        let (s, w) = self.merge_and_cap(parts, parents, &pool, kind, cfg, max_states);
         t_merge += tm.elapsed().as_secs_f64();
         self.times = PhaseTimes {
             expand: t0.elapsed().as_secs_f64() - t_merge,
@@ -834,13 +1150,14 @@ impl Core {
         pool: &[Position],
         kind: KeyKind,
         cfg: &BeliefConfig,
+        max_states: usize,
     ) -> (Vec<Position>, Vec<f64>) {
         let src = Sources { parents, pool };
         let mut groups = group_parts(parts, src, kind);
-        if groups.len() > cfg.max_states.max(1) {
+        if groups.len() > max_states {
             let weights: Vec<f64> = groups.iter().map(|e| e.w).collect();
             let mut rng = self.rng_for_resample(cfg);
-            let picks = resample(&weights, cfg.resample_target(), &mut rng);
+            let picks = resample(&weights, cfg.target_for(max_states), &mut rng);
             self.mark_sampled();
             groups = picks
                 .into_iter()
@@ -940,8 +1257,8 @@ mod tests {
             let mut no_cp = b.clone();
             no_cp.core.checkpoint = None;
             for epoch in [1u64, 2] {
-                let a = b.replay(epoch);
-                let c = no_cp.replay(epoch);
+                let a = b.replay(epoch).0;
+                let c = no_cp.replay(epoch).0;
                 match (a, c) {
                     (Some(a), Some(c)) => {
                         assert_eq!(a.states, c.states);
@@ -979,5 +1296,70 @@ mod tests {
             guarded |= b.status() != BeliefStatus::Exact;
         }
         assert!(guarded);
+    }
+
+    /// Snapshots are kept only before resamplings and bounded in number;
+    /// regrowing from the first one (still exact) with caps that are never
+    /// hit reproduces the exact belief bit for bit.
+    #[test]
+    fn snapshots_and_exact_regrowth() {
+        let mut rng = Rng::new(21);
+        let mut game = Game::new().with_max_plies(24);
+        let small = BeliefConfig {
+            max_states: 300,
+            lookback: 50,
+            ..BeliefConfig::default()
+        };
+        let mut b = Belief::new(Color::White, small);
+        let mut e = Belief::new(Color::White, BeliefConfig::default());
+        let mut few = Belief::new(
+            Color::White,
+            BeliefConfig {
+                max_states: 300,
+                lookback: 2,
+                ..BeliefConfig::default()
+            },
+        );
+        for x in [&mut b, &mut e, &mut few] {
+            x.update(&game.observation(Color::White));
+        }
+        while !game.is_over() {
+            let moves = game.legal_moves();
+            game.push(moves[rng.below(moves.len())]).unwrap();
+            for x in [&mut b, &mut e, &mut few] {
+                x.update(&game.observation(Color::White));
+            }
+            assert!(few.core.snapshots.len() <= 2);
+            for s in b.core.snapshots.iter() {
+                assert!(s.resample_events < b.core.resample_events);
+            }
+        }
+        assert!(e.is_exact());
+        assert!(!b.is_exact());
+        assert!(!b.core.snapshots.is_empty());
+        let snap = b.core.snapshots[0].clone();
+        assert_eq!(snap.status, BeliefStatus::Exact);
+        let mut wide = b.clone();
+        wide.cfg.max_states = 10_000_000;
+        let (core, _) = wide.regrow(&snap, 77);
+        let core = core.expect("exact regrowth is non-empty");
+        assert_eq!(core.states, e.core.states);
+        assert_eq!(
+            core.weights.iter().map(|w| w.to_bits()).collect::<Vec<_>>(),
+            e.core
+                .weights
+                .iter()
+                .map(|w| w.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(core.status, BeliefStatus::Exact);
+        // With the real caps the regrowth is a fresh sample of the cap size.
+        if let (Some(c), _) = b.regrow(&snap, 78) {
+            assert!(c.states.len() <= 300);
+            let obs = b.history.last().unwrap();
+            for s in &c.states {
+                assert!(s.observation(Color::White).same_info(obs));
+            }
+        }
     }
 }

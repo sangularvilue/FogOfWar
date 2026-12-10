@@ -1,5 +1,5 @@
 //! Playing games: one game ([`play_game`]), many games in parallel
-//! ([`run_jobs`]) and per-pairing summaries ([`summarize`]).
+//! ([`run_jobs_with`]) and per-pairing summaries ([`summarize`]).
 //!
 //! Every game's seeds derive from `(seed, pairing, pair index)` (game seed)
 //! and the player index (agent seeds) only, and every game builds fresh
@@ -168,11 +168,16 @@ pub fn play_game(
     (game, stats)
 }
 
-/// Plays all jobs on `threads` threads; results are in job order.
-pub fn run_jobs(
+/// Plays all jobs on `threads` threads; results are in job order. With
+/// `inner > 0` every game thread runs its agents' internal parallel work
+/// (belief updates) on a private pool of `inner` threads instead of the
+/// shared global pool, which bounds the total CPU use to about
+/// `threads * inner`. Results are identical for any thread counts.
+pub fn run_jobs_with(
     specs: &[String],
     jobs: &[Job],
     threads: usize,
+    inner: usize,
     max_plies: u32,
     limits: &Limits,
 ) -> Vec<GameRecord> {
@@ -184,25 +189,37 @@ pub fn run_jobs(
     let step = (n / 50).max(1);
     std::thread::scope(|s| {
         for _ in 0..threads.clamp(1, n.max(1)) {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= n {
-                    break;
-                }
-                let job = jobs[i];
-                let mut w = make_player(&specs[job.white]).expect("spec validated");
-                let mut b = make_player(&specs[job.black]).expect("spec validated");
-                let seeds = [agent_seed(job.seed, job.white), agent_seed(job.seed, job.black)];
-                let (game, side) = play_game([&mut w, &mut b], seeds, max_plies, limits, None);
-                *slots[i].lock().unwrap() = Some(GameRecord {
-                    job,
-                    outcome: game.outcome().expect("finished"),
-                    moves: game.moves().to_vec(),
-                    side,
+            s.spawn(|| {
+                let pool = (inner > 0).then(|| {
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(inner)
+                        .build()
+                        .expect("thread pool")
                 });
-                let d = done.fetch_add(1, Ordering::Relaxed) + 1;
-                if progress && (d.is_multiple_of(step) || d == n) {
-                    eprint!("\r  {d}/{n} games");
+                let work = || loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let job = jobs[i];
+                    let mut w = make_player(&specs[job.white]).expect("spec validated");
+                    let mut b = make_player(&specs[job.black]).expect("spec validated");
+                    let seeds = [agent_seed(job.seed, job.white), agent_seed(job.seed, job.black)];
+                    let (game, side) = play_game([&mut w, &mut b], seeds, max_plies, limits, None);
+                    *slots[i].lock().unwrap() = Some(GameRecord {
+                        job,
+                        outcome: game.outcome().expect("finished"),
+                        moves: game.moves().to_vec(),
+                        side,
+                    });
+                    let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if progress && (d.is_multiple_of(step) || d == n) {
+                        eprint!("\r  {d}/{n} games");
+                    }
+                };
+                match &pool {
+                    Some(p) => p.install(work),
+                    None => work(),
                 }
             });
         }
@@ -377,8 +394,8 @@ mod tests {
         assert_eq!(jobs.len(), 8);
         assert_eq!(jobs[0].seed, jobs[1].seed);
         assert_eq!((jobs[1].white, jobs[1].black), (1, 0));
-        let r1 = run_jobs(&specs, &jobs, 1, 200, &Limits::NONE);
-        let r3 = run_jobs(&specs, &jobs, 3, 200, &Limits::NONE);
+        let r1 = run_jobs_with(&specs, &jobs, 1, 0, 200, &Limits::NONE);
+        let r3 = run_jobs_with(&specs, &jobs, 3, 0, 200, &Limits::NONE);
         for (x, y) in r1.iter().zip(&r3) {
             assert_eq!(x.moves, y.moves);
             assert_eq!(x.outcome, y.outcome);
@@ -386,7 +403,7 @@ mod tests {
         }
         // Self-play: the colour-swapped twin is a different game.
         let same = vec!["greedy:temp=1".to_string(), "greedy:temp=1".to_string()];
-        let r = run_jobs(&same, &pairing_jobs(0, 1, 2, 5, 0), 1, 200, &Limits::NONE);
+        let r = run_jobs_with(&same, &pairing_jobs(0, 1, 2, 5, 0), 1, 0, 200, &Limits::NONE);
         assert_ne!(r[0].moves, r[1].moves);
         let refs: Vec<&GameRecord> = r1.iter().collect();
         let s = summarize(0, 1, &refs);
@@ -406,8 +423,8 @@ mod tests {
             "bayes:worlds=8,states=2000".to_string(),
         ];
         let jobs = pairing_jobs(0, 1, 4, 9, 0);
-        let r1 = run_jobs(&specs, &jobs, 1, 120, &Limits::NONE);
-        let r2 = run_jobs(&specs, &jobs, 2, 120, &Limits::NONE);
+        let r1 = run_jobs_with(&specs, &jobs, 1, 0, 120, &Limits::NONE);
+        let r2 = run_jobs_with(&specs, &jobs, 2, 1, 120, &Limits::NONE);
         for (x, y) in r1.iter().zip(&r2) {
             assert_eq!(x.moves, y.moves);
             assert_eq!(x.outcome, y.outcome);
