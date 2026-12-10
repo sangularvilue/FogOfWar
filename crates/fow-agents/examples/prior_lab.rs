@@ -45,7 +45,9 @@ use std::time::Instant;
 use fow_agents::common::{belief_seed, king_capturable, sample_worlds, PriorChoice};
 use fow_agents::kingsafe::KingTest;
 use fow_agents::search::SearchConfig;
-use fow_belief::{eval as beval, Belief, PriorConfig, RichPrior, NUM_FEATURES, NUM_RICH, RICH_NAMES};
+use fow_belief::{
+    eval as beval, Belief, PriorConfig, RichPrior, NUM_FEATURES, NUM_RICH, RICH_NAMES,
+};
 use fow_core::{Color, Game, Move};
 use fow_engine::{mix_seed, EngineConfig};
 
@@ -187,7 +189,10 @@ impl P<'_> {
             _ => {
                 let start = self.i;
                 while self.i < self.s.len()
-                    && matches!(self.s[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                    && matches!(
+                        self.s[self.i],
+                        b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'
+                    )
                 {
                     self.i += 1;
                 }
@@ -301,7 +306,7 @@ fn build_data(games: &[Rec], threads: usize) -> Data {
         .build()
         .unwrap();
     use rayon::prelude::*;
-    let per_game: Vec<(Vec<f32>, Vec<(usize, usize, usize)>)> = pool.install(|| {
+    let per_game: Vec<GameFeatures> = pool.install(|| {
         games
             .par_iter()
             .map(|g| {
@@ -322,7 +327,10 @@ fn build_data(games: &[Rec], threads: usize) -> Data {
                     for v in &f {
                         feats.extend(v.iter().map(|&x| x as f32));
                     }
-                    let label = labels.iter().position(|l| *l == g.label[c.index()]).unwrap();
+                    let label = labels
+                        .iter()
+                        .position(|l| *l == g.label[c.index()])
+                        .unwrap();
                     decs.push((moves.len(), chosen, label));
                     game.push(m).unwrap();
                 }
@@ -757,9 +765,7 @@ fn cmd_fit(args: &Args) {
             models.push((format!("rich-{l}"), th, mask_all));
         }
     }
-    println!(
-        "\nheld-out move log-loss (nats/decision, 95% CI clustered by game; uniform = ln n)"
-    );
+    println!("\nheld-out move log-loss (nats/decision, 95% CI clustered by game; uniform = ln n)");
     print!("  {:<10} {:>7} {:>8}", "mover", "n", "uniform");
     for (name, _, _) in &models {
         print!(" {name:>18}");
@@ -791,7 +797,11 @@ fn cmd_fit(args: &Args) {
             if sel.is_empty() {
                 continue;
             }
-            print!("  {name:<10} {:>7} {:>8.4}", sel.len(), uniform_loss(&data, sel));
+            print!(
+                "  {name:<10} {:>7} {:>8.4}",
+                sel.len(),
+                uniform_loss(&data, sel)
+            );
             for (_, th, mask) in &models {
                 let (m, ci, _) = clustered(th, mask, &data, sel);
                 print!(" {m:>9.4} ± {ci:<6.4}");
@@ -924,7 +934,11 @@ impl Cal {
 
 /// Replays one game; one `Cal` per prior (both players pooled), plus the
 /// per-game ln w(true) sum over decisions where every prior holds the truth.
-fn calib_game(g: &Rec, gi: usize, cfgs: &[fow_belief::BeliefConfig]) -> (Vec<Cal>, Vec<f64>, usize) {
+fn calib_game(
+    g: &Rec,
+    gi: usize,
+    cfgs: &[fow_belief::BeliefConfig],
+) -> (Vec<Cal>, Vec<f64>, usize) {
     let np = cfgs.len();
     let mut beliefs: Vec<Belief> = Vec::new();
     for c in Color::ALL {
@@ -1073,8 +1087,7 @@ fn cmd_calib(args: &Args) {
         .collect();
     let np = cfgs.len();
     let next = AtomicUsize::new(0);
-    let slots: Vec<Mutex<Option<(Vec<Cal>, Vec<f64>, usize)>>> =
-        (0..games.len()).map(|_| Mutex::new(None)).collect();
+    let slots: Vec<Mutex<Option<GameCalib>>> = (0..games.len()).map(|_| Mutex::new(None)).collect();
     std::thread::scope(|sc| {
         for _ in 0..args.threads.max(1) {
             sc.spawn(|| {
@@ -1093,14 +1106,14 @@ fn cmd_calib(args: &Args) {
             });
         }
     });
-    let res: Vec<(Vec<Cal>, Vec<f64>, usize)> = slots
+    let res: Vec<GameCalib> = slots
         .into_iter()
         .map(|m| m.into_inner().unwrap().unwrap())
         .collect();
     let mut tot = vec![Cal::default(); np];
     for (c, _, _) in &res {
-        for k in 0..np {
-            tot[k].add(&c[k]);
+        for (t, ck) in tot.iter_mut().zip(c) {
+            t.add(ck);
         }
     }
     println!(
@@ -1122,8 +1135,7 @@ fn cmd_calib(args: &Args) {
         "Δln w vs first",
         "ms/upd"
     );
-    for k in 0..np {
-        let t = &tot[k];
+    for (k, t) in tot.iter().enumerate() {
         // Paired per-game difference of the mean ln w(true) (decisions with
         // the truth in P under every prior).
         let diffs: Vec<f64> = res
@@ -1154,8 +1166,7 @@ fn cmd_calib(args: &Args) {
     println!(
         "  choice-free: our king attacked before our move (P vs true count); P_kc over all legal moves (Σ vs true, Brier/1k)"
     );
-    for k in 0..np {
-        let t = &tot[k];
+    for (k, t) in tot.iter().enumerate() {
         println!(
             "  {:<14} attacked {:>7.1} vs {:<5} all-moves {:>9.1} vs {:<7} brier {:.3}",
             args.priors[k],
@@ -1167,9 +1178,9 @@ fn cmd_calib(args: &Args) {
         );
     }
     println!("  by modelled opponent: truth∈P / mean ln w(true) / events / ΣP_kc");
-    for k in 0..np {
+    for (k, t) in tot.iter().enumerate() {
         let mut line = format!("  {:<14}", args.priors[k]);
-        for (opp, v) in &tot[k].by_opp {
+        for (opp, v) in &t.by_opp {
             line.push_str(&format!(
                 "  {opp}: {:.1}% / {:.3} / {:.0} / {:.1}",
                 100.0 * v[1] / v[0].max(1.0),
@@ -1180,8 +1191,8 @@ fn cmd_calib(args: &Args) {
         }
         println!("{line}");
     }
-    for k in 0..np {
-        for (opp, (w, n)) in &tot[k].mix {
+    for (k, t) in tot.iter().enumerate() {
+        for (opp, (w, n)) in &t.mix {
             println!(
                 "  {} final mixture weights modelling {opp} (mean of {n}): [{}]",
                 args.priors[k],
@@ -1193,6 +1204,12 @@ fn cmd_calib(args: &Args) {
         }
     }
 }
+
+/// Per game: the flattened feature rows and (start row, moves, chosen) per decision.
+type GameFeatures = (Vec<f32>, Vec<(usize, usize, usize)>);
+/// Per game: tallies per prior, Σ ln w(true) per prior, and the number of
+/// decisions with the truth in P under every prior.
+type GameCalib = (Vec<Cal>, Vec<f64>, usize);
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();

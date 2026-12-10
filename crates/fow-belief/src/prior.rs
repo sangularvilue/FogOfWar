@@ -250,7 +250,8 @@ impl PriorConfig {
             PriorKind::Softmax => Box::new(SoftmaxPrior::new(*self)),
             PriorKind::Rich => Box::new(RichPrior::new(*self)),
             PriorKind::Mixture => Box::new(MixturePrior::new(
-                self.mixture.expect("PriorKind::Mixture needs PriorConfig::mixture"),
+                self.mixture
+                    .expect("PriorKind::Mixture needs PriorConfig::mixture"),
             )),
         }
     }
@@ -727,8 +728,8 @@ impl RichCtx {
             }
             if !is_king {
                 let za = (att_to & self.zone).count_ones() as f64;
-                let zb = (piece_attacks(moved, mover, m.from, self.occ) & self.zone).count_ones()
-                    as f64;
+                let zb =
+                    (piece_attacks(moved, mover, m.from, self.occ) & self.zone).count_ones() as f64;
                 f[12] = za;
                 f[13] = za - zb;
                 let dt = chebyshev(m.to, k);
@@ -746,7 +747,8 @@ impl RichCtx {
         }
         // Newly attacked observer pieces (king excluded).
         let before = piece_attacks(moved, mover, m.from, self.occ);
-        let newly = att_to & self.obs_occ & !self.obs[PieceKind::King.index()] & !captured & !before;
+        let newly =
+            att_to & self.obs_occ & !self.obs[PieceKind::King.index()] & !captured & !before;
         if newly != 0 {
             for k in [
                 PieceKind::Queen,
@@ -800,7 +802,8 @@ impl RichCtx {
             let by = (pawn_attacks(mover, kk) & o[PieceKind::Pawn.index()])
                 | (knight_attacks(kk) & o[PieceKind::Knight.index()])
                 | (king_attacks(kk) & o[PieceKind::King.index()])
-                | (t.bishop(kk, occ2) & (o[PieceKind::Bishop.index()] | o[PieceKind::Queen.index()]))
+                | (t.bishop(kk, occ2)
+                    & (o[PieceKind::Bishop.index()] | o[PieceKind::Queen.index()]))
                 | (t.rook(kk, occ2) & (o[PieceKind::Rook.index()] | o[PieceKind::Queen.index()]));
             if by & alive != 0 {
                 f[29] = 1.0;
@@ -964,7 +967,12 @@ impl MovePrior for MixturePrior {
     }
 
     fn initial_weights(&self) -> Vec<f64> {
-        let w: Vec<f64> = self.spec.components.iter().map(|c| c.weight.max(0.0)).collect();
+        let w: Vec<f64> = self
+            .spec
+            .components
+            .iter()
+            .map(|c| c.weight.max(0.0))
+            .collect();
         let z: f64 = w.iter().sum();
         if z > 0.0 {
             w.iter().map(|x| x / z).collect()
