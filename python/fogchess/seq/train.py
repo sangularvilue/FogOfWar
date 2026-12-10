@@ -40,7 +40,7 @@ import fogchess as fc
 
 from ..nn.train import Prefetcher, make_amp, masked_log_softmax, param_groups, select_device
 from .data import SeqData, collate, length_batches, load_seq_data, to_torch
-from .model import SeqConfig, SeqNet, count_parameters
+from .model import FIRST_ARCHITECTURE, SeqConfig, SeqNet, count_parameters
 
 CHECKPOINT_FORMAT = "fogchess-seq"
 CHECKPOINT_VERSION = 1
@@ -174,13 +174,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--layers", type=int, default=6)
     p.add_argument("--heads", type=int, default=4)
     p.add_argument("--mlp-ratio", type=int, default=4)
-    p.add_argument("--decoder-layers", type=int, default=1)
-    p.add_argument("--no-decoder-cross", action="store_true", help="decoder slots without cross-attention")
+    p.add_argument("--decoder-layers", type=int, default=2, help="slot (board) layers of the decoder")
+    p.add_argument("--decoder-cross", action=argparse.BooleanOptionalAction, default=False,
+                   help="decoder slots also cross-attend to the token stream")
     p.add_argument("--no-belief", action="store_true", help="no auxiliary belief head")
-    p.add_argument("--square-link", action="store_true",
+    p.add_argument("--square-link", action=argparse.BooleanOptionalAction, default=True,
                    help="trunk blocks also read the previous token about the same square (SeqConfig.square_link)")
-    p.add_argument("--pair-policy", action="store_true",
+    p.add_argument("--pair-policy", action=argparse.BooleanOptionalAction, default=True,
                    help="policy logits add a from-slot x to-slot attention score (SeqConfig.pair_policy)")
+    p.add_argument("--first-architecture", action="store_true",
+                   help="the README's first architecture: --decoder-layers 1 --decoder-cross --no-square-link "
+                        "--no-pair-policy")
     p.add_argument("--dropout", type=float, default=0.0)
     p.add_argument("--tokens", type=int, default=8192, help="padded tokens per batch (B * T_max)")
     p.add_argument("--max-decisions", type=int, default=None, help="decisions per stream per step (random subset)")
@@ -245,10 +249,12 @@ def train(args: argparse.Namespace) -> Dict[str, Any]:
     else:
         cfg = SeqConfig(
             d_model=args.d_model, layers=args.layers, heads=args.heads, mlp_ratio=args.mlp_ratio,
-            decoder_layers=args.decoder_layers, decoder_cross=not args.no_decoder_cross,
+            decoder_layers=args.decoder_layers, decoder_cross=args.decoder_cross,
             belief_head=not args.no_belief, dropout=args.dropout, square_link=args.square_link,
             pair_policy=args.pair_policy,
         )
+        if args.first_architecture:
+            cfg = SeqConfig(**{**cfg.to_dict(), **FIRST_ARCHITECTURE})
         model = SeqNet(cfg).to(device)
     n_params = count_parameters(model)
     opt = torch.optim.AdamW(param_groups(model, args.weight_decay), lr=args.lr, betas=(0.9, 0.98))

@@ -202,7 +202,7 @@ from fogchess.nn import gen_data  # noqa: E402
 from fogchess.seq import data as sdata  # noqa: E402
 from fogchess.seq import train as strain  # noqa: E402
 from fogchess.seq.agent import SeqAgent, load_seq_checkpoint  # noqa: E402
-from fogchess.seq.model import SeqConfig, SeqNet, action_to_squares, count_parameters  # noqa: E402
+from fogchess.seq.model import FIRST_ARCHITECTURE, SeqConfig, SeqNet, action_to_squares, count_parameters  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -296,9 +296,9 @@ def small_config(**kw):
 
 
 @pytest.mark.parametrize(
-    "kw", [{}, {"decoder_cross": False}, {"belief_head": False}, {"decoder_layers": 2}, {"square_link": True},
-           {"square_link": True, "chunk": 3}, {"pair_policy": True},
-           {"square_link": True, "pair_policy": True, "decoder_layers": 2, "decoder_cross": False}])
+    "kw", [{}, {"chunk": 3}, {"belief_head": False}, {"decoder_cross": True}, {"square_link": False},
+           {"pair_policy": False}, dict(FIRST_ARCHITECTURE), {**FIRST_ARCHITECTURE, "decoder_cross": False},
+           {**FIRST_ARCHITECTURE, "decoder_layers": 2}, {**FIRST_ARCHITECTURE, "belief_head": False}])
 def test_incremental_equals_full_sequence(games_dir, kw):
     torch.manual_seed(0)
     _, out, _ = games_dir
@@ -307,10 +307,10 @@ def test_incremental_equals_full_sequence(games_dir, kw):
     chunk = kw.pop("chunk", 1)  # observations per extend() call (decisions only at chunk ends)
     m = SeqNet(small_config(**kw)).eval()
     with torch.no_grad():  # make the optional parts matter (they start near zero)
-        if kw.get("square_link"):
+        if m.config.square_link:
             for blk in m.blocks:
                 blk.link.weight.normal_(0, 0.3)
-        if kw.get("pair_policy"):
+        if m.config.pair_policy:
             m.pol_q.weight.normal_(0, 0.3)
             m.pol_k.weight.normal_(0, 0.3)
     streams = [0, 1, 6, 9]
@@ -359,18 +359,30 @@ def test_prev_same_square(games_dir):
 
 
 def test_policy_layout_and_parameter_count():
-    m = SeqNet()
-    assert 1.2e6 < count_parameters(m) < 2.0e6
+    assert 1.7e6 < count_parameters(SeqNet()) < 1.9e6
+    assert 1.5e6 < count_parameters(SeqNet(SeqConfig(**FIRST_ARCHITECTURE))) < 1.6e6
     torch.manual_seed(0)
     small = SeqNet(small_config()).eval()
     with torch.no_grad():
         small.policy.weight.zero_()
         small.policy.bias.copy_(torch.arange(73, dtype=torch.float32))
+        small.pol_q.weight.zero_()  # pair term off: only the per-slot planes
+        small.pol_q.bias.zero_()
     st = small.init_state()
     small.extend(st, fc.Tokenizer(0).observe(fc.Game().observation(0)))
     logits = small.decide(st)["policy"]
     # logits[(sq * 73) + plane] == plane: the AlphaZero layout from_sq' * 73 + plane.
     assert torch.equal(logits.view(64, 73), torch.arange(73, dtype=torch.float32).expand(64, 73))
+
+
+def test_config_defaults_and_legacy_checkpoints():
+    cfg = SeqConfig()
+    assert (cfg.square_link, cfg.pair_policy, cfg.decoder_layers, cfg.decoder_cross) == (True, True, 2, False)
+    # a config stored before the options existed loads as it was trained
+    old = {k: v for k, v in SeqConfig(**FIRST_ARCHITECTURE).to_dict().items()
+           if k not in ("square_link", "pair_policy")}
+    assert SeqConfig.from_dict(old) == SeqConfig(**FIRST_ARCHITECTURE)
+    assert SeqConfig.from_dict(cfg.to_dict()) == cfg
 
 
 def test_pair_policy_targets():

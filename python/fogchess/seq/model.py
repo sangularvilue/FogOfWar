@@ -58,26 +58,29 @@ PLY_FEATURES = 16
 
 @dataclass
 class SeqConfig:
-    """Architecture of :class:`SeqNet` (stored in every checkpoint)."""
+    """Architecture of :class:`SeqNet` (stored in every checkpoint).
+
+    The defaults are the second architecture of the README ("arch2"); the
+    first one is :data:`FIRST_ARCHITECTURE` (one decoder layer with
+    cross-attention, no square links, no pair policy)."""
 
     d_model: int = 128
     layers: int = 6
     heads: int = 4
     mlp_ratio: int = 4
-    decoder_layers: int = 1
+    decoder_layers: int = 2
     #: Decoder slots cross-attend to the token prefix (else: slot
     #: initialisation + slot self-attention only).
-    decoder_cross: bool = True
+    decoder_cross: bool = False
     belief_head: bool = True
     value_hidden: int = 128
     rope_base: float = 1000.0
     dropout: float = 0.0
     #: Trunk blocks read the block input at the previous token about the
-    #: same square (False in checkpoints that predate the option).
-    square_link: bool = False
-    #: Policy logits add a from-slot · to-slot attention score (False in
-    #: checkpoints that predate the option).
-    pair_policy: bool = False
+    #: same square.
+    square_link: bool = True
+    #: Policy logits add a from-slot · to-slot attention score.
+    pair_policy: bool = True
     model_type: str = MODEL_TYPE
     token_format_version: int = fc.TOKEN_FORMAT_VERSION
     extra: Dict[str, Any] = field(default_factory=dict)
@@ -87,7 +90,16 @@ class SeqConfig:
 
     @classmethod
     def from_dict(cls, d: dict) -> "SeqConfig":
-        return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
+        """Options missing from a stored config take the value they had
+        before they existed (:data:`LEGACY_DEFAULTS`), never the current
+        default."""
+        return cls(**{**LEGACY_DEFAULTS, **{k: v for k, v in d.items() if k in cls.__dataclass_fields__}})
+
+
+#: Values of options added after the first checkpoints were written.
+LEGACY_DEFAULTS: Dict[str, Any] = {"decoder_layers": 1, "decoder_cross": True, "square_link": False, "pair_policy": False}
+#: The first architecture of the README (``SeqConfig(**FIRST_ARCHITECTURE)``).
+FIRST_ARCHITECTURE: Dict[str, Any] = dict(LEGACY_DEFAULTS)
 
 
 _ACTION_TO: Optional[torch.Tensor] = None
