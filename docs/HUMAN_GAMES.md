@@ -43,4 +43,6 @@ include blitz mistakes; for value targets, timeouts say little about the
 position and are better dropped or down-weighted. The set is about the size of
 one engine dataset (4,200 games): useful for pretraining, for measuring how
 often a network or engine plays the human move, and for refitting the opponent
-move prior of the engines' belief, which is currently fitted on engine games.
+move prior of the engines' belief. That prior is now fitted on these games
+together with engine games; it is the `human` component of `prior=adapt`
+(crates/fow-agents/README.md, "Opponent model v2").
