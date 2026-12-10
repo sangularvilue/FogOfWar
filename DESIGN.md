@@ -300,3 +300,43 @@ Harness pitfalls (they voided their own early results)
 * Regression fixtures to port: blocked (incl. double-push-blocked-on-middle)
   pawn pushes; king stepping onto a square covered by an unseen pawn;
   1.c4 d5 2.Qa4 d4?? 3.Qxe8 (king capture through fog).
+
+## 9. Network input: the raw observation stream (decision)
+
+The networks we train from now on read **only their own raw observation
+stream**: what the player sees each ply, from its own point of view. No
+engine-derived input: no belief planes, no remembered-piece memory, no
+material counts, no staleness. Each ply contributes only what is new
+(zero redundancy), and attention (a transformer) learns which pieces
+relate and does the inference itself. The engines (E4/E5) keep their
+belief tracker; this decision concerns the networks only. The engineered
+ResNet features (`docs/FEATURES.md`, v1/v2) stay available for comparison
+and for the shipped networks.
+
+* **Token format** (`fow-data::tokens`, version `TOKEN_FORMAT_VERSION` = 1;
+  Python `fogchess.Tokenizer`): per observation, one `(square, content)`
+  token per square whose content changed (fog / visible-empty / own P..K /
+  enemy P..K; squares oriented as in §4, so moves line up with the 4672
+  actions), then one step token (kind, ply, to-move, our move when we moved,
+  castling flags, e.p. square, outcome). The start observation is a full
+  snapshot. The tokens invert exactly to the observations and are a pure
+  function of them (anti-cheat harness test).
+* **Training data** is stored as move lists plus the teacher's sparse policy
+  and value; tokens, legal moves, outcomes and the hidden-board label (a
+  training target of an optional belief head, never an input) are replayed
+  in Rust on load.
+* **Model** (`python/fogchess/seq`): causal transformer over one player's
+  tokens, decisions read at the step tokens where the player is to move;
+  policy over the 4672 actions from 64 square slots; W/D/L value; a KV-cache
+  path for play. See `python/fogchess/seq/README.md`. The model's
+  structural priors are pure indices over the player's own stream (the
+  latest token per square, the previous token about the same square, a
+  move's from/to squares), not derived inputs.
+* **First measurement** (Round 2 data: 4,200 E5/E4 games, one CPU thread,
+  3,000 steps): the transformer trails the engineered-plane ResNets —
+  top-1 0.50 vs 0.53 (v1) / 0.57 (v2), 0.66 vs 0.77 / 0.91 against
+  guardian, 0.19 head-to-head against v2. With engineered inputs the board,
+  the remembered pieces and the belief are given; the transformer must
+  learn them. At this budget it is compute-limited (still improving; half
+  the games give the same result), so the next step is longer training,
+  then more games or RL.
