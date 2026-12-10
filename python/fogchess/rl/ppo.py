@@ -35,7 +35,7 @@ Algorithm (one iteration):
 Outputs in ``--out``: ``log.jsonl`` (one record per iteration), ``last.pt``
 / ``best.pt`` (checkpoints in the supervised format: ``NNAgent``,
 ``fogchess.nn.evaluate`` and the GUI load them unchanged; ``best.pt`` is
-the final network), ``snapshots/snap_<iter>.pt``, ``summary.json``.
+the final network), ``snapshots/snap<iter>.pt``, ``summary.json``.
 """
 
 from __future__ import annotations

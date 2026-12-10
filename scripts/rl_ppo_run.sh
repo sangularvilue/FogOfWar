@@ -6,7 +6,7 @@
 #
 # Environment overrides (defaults = the reported run on 2 CPU cores):
 #   OUT=runs/rl/ppo_e5e4_v2   MINUTES=150   THREADS=2   JOBS=2   DEVICE=auto
-#   ENVS=64   ROLLOUT=32   SEED=1   GAMES=200
+#   ENVS=64   ROLLOUT=32   MINIBATCH=512   LR=3e-5   SEED=1   GAMES=200
 #
 # League: E4 `bayes` (30k states, base weight 3), guardian (1), E5 `search`
 # (cheap config, 1) inside the env, plus the imitation init (pinned) and the
@@ -18,7 +18,7 @@
 # games) and head-to-head vs the init network.
 #
 # On an Apple-silicon Mac (MPS picked automatically), e.g.:
-#   THREADS=8 JOBS=8 ENVS=256 MINUTES=240 scripts/rl_ppo_run.sh
+#   THREADS=8 JOBS=8 ENVS=256 MINIBATCH=2048 LR=6e-5 MINUTES=240 scripts/rl_ppo_run.sh
 # (see python/README.md, "Reinforcement learning").
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -32,6 +32,8 @@ JOBS=${JOBS:-2}
 DEVICE=${DEVICE:-auto}
 ENVS=${ENVS:-64}
 ROLLOUT=${ROLLOUT:-32}
+MINIBATCH=${MINIBATCH:-512}
+LR=${LR:-3e-5}
 SEED=${SEED:-1}
 GAMES=${GAMES:-200}
 INIT=models/e5e4-imitation-v2-6x64/best.pt
@@ -39,8 +41,8 @@ mkdir -p "$OUT" runs/eval
 
 if [[ $STAGE == train || $STAGE == all ]]; then
     python -m fogchess.rl.ppo --init "$INIT" --out "$OUT" --minutes "$MINUTES" \
-        --envs "$ENVS" --rollout "$ROLLOUT" --epochs 2 --minibatch 512 \
-        --lr 3e-5 --lr-final-frac 0.3 --value-warmup 5 --warmup-lr 2e-4 \
+        --envs "$ENVS" --rollout "$ROLLOUT" --epochs 2 --minibatch "$MINIBATCH" \
+        --lr "$LR" --lr-final-frac 0.3 --value-warmup 5 --warmup-lr 2e-4 \
         --vf-coef 0.5 --ent-coef 0.003 --kl-coef 0.1 --kl-coef-final 0.02 --target-kl 0.03 \
         --belief-coef 0.25 \
         --engines "bayes:states=30000@3" "guardian@1" "search:worlds=16,kcworlds=256,states=30000@1" \
@@ -51,7 +53,7 @@ fi
 
 if [[ $STAGE == eval || $STAGE == all ]]; then
     python -m fogchess.nn.evaluate --checkpoint "$OUT/best.pt" --opponents guardian bayes search \
-        --games "$GAMES" --temperature 0 --seed 1 --jobs "$JOBS" --out runs/eval/ppo_e5e4_v2.json
+        --games "$GAMES" --temperature 0 --seed 1 --jobs "$JOBS" --out "runs/eval/$(basename "$OUT").json"
     python scripts/nn_head_to_head.py "$OUT/best.pt" "$INIT" --games "$GAMES" \
-        --out runs/eval/ppo_e5e4_v2_vs_init.json
+        --out "runs/eval/$(basename "$OUT")_vs_init.json"
 fi

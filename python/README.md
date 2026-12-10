@@ -517,16 +517,29 @@ while True:
   pure function of `(seed, i, k, mix, actions)`: results are identical for
   any thread count and any number of other envs (`tests/determinism.rs`).
 
-**Throughput** (learner steps/s = one learner move + the opponent's reply;
-random legal learner moves, 64 envs, Linux x86-64 box shared with another
-job; `cargo run --release -p fow-rl --example throughput -- --threads 1,2
---features 2 --opponents ...`):
+**Throughput** — learner steps/s (one learner move + the opponent's
+reply), random legal moves for the learner and the external seat, 64 envs,
+6 s per cell, on the 4-vCPU Xeon (2.3 GHz) dev box while other jobs used
+the remaining cores (`cargo run --release -p fow-rl --example throughput --
+--threads 1,2 --features 2|1|0 --opponents ...`; 0 = raw):
 
-THROUGHPUT_TABLE
+| opponent | v2 planes, 1 / 2 threads | v1 planes, 1 / 2 | raw, 1 / 2 |
+|---|---|---|---|
+| guardian | 1,865 / 1,959 | 59,954 / 49,168 | 82,918 / 73,790 |
+| E4 `bayes:states=30000` | 127 / 202 | 220 / 291 | 229 / 298 |
+| E5 `search:worlds=16,kcworlds=256,states=30000` | 55 / 68 | 58 / 71 | 61 / 67 |
+| external (both seats encoded; moves from the caller) | 174 / 205 | 58,301 / 53,498 | 107,737 / 95,872 |
 
-In the PPO loop (6×64 network acting and the KL reference evaluated on
-every step, 2 cores: 2 env threads, 2 torch threads, alternating) a
-rollout + update runs at **PPO_RATE samples/s**.
+The env itself is cheap (≈ 10 µs per step with raw output); the cost is
+the v2 feature belief (one tracker per encoded seat, 1–5 ms per ply in
+long random games) and the E4/E5 engines' own beliefs and search. With
+microsecond steps a second thread does not pay (one barrier per step);
+with heavy, uneven steps (E5) scaling suffers from the per-step barrier —
+use many envs per thread. In the PPO loop (6×64 network + KL reference on
+every learner step, snapshots on the external seats; 2 env threads and 2
+torch threads, alternating) the reported run averaged **29 samples/s**
+(50 in the least contended iterations): per 2048 samples 40 s env, 22 s
+network forward passes, 18 s update.
 
 ### PPO (`python -m fogchess.rl.ppo`)
 
@@ -582,13 +595,111 @@ base mass. Minimal on purpose: no exploiters, no main-agent population.
 
 ### First run (2 CPU cores, 150 minutes)
 
-RUN_RESULTS
+`scripts/rl_ppo_run.sh` from `models/e5e4-imitation-v2-6x64` (outputs in
+`runs/rl/ppo_e5e4_v2/`, evaluations in `runs/eval/ppo_e5e4_v2*.json`).
+The 4-core box was shared with other jobs (load 5–9), so the run got
+roughly 1–1.5 effective cores: **150 min, 113 iterations, 231,424 learner
+decisions, 6,565 games** (mean 70 plies), 12–83 samples/s.
+
+Settings: 64 envs × 32 steps per iteration, 2 epochs × minibatch 512,
+Adam lr 3e-5 → 30 % (linear), value warm-up 5 iterations (heads only, lr
+2e-4), vf 0.5, entropy 0.003, β 0.1 → 0.02, target KL 0.03 (never reached:
+approx KL ≤ 0.002 per iteration, clip fraction ≤ 1 %), belief 0.25,
+max 300 plies, seed 1. League: E4 `bayes:states=30000` (base 3),
+guardian (1), E5 `search:worlds=16,kcworlds=256,states=30000` (1), the
+init network (pinned), snapshots every 25 iterations (4 active, 30 % of
+the base mass). Over the run PFSP moved the games to the hard opponents:
+3,331 vs E4, 1,358 vs E5, 362 vs guardian, 1,514 vs snapshots.
+
+Learning curve of the rollouts (the learner *sampling* at T = 1, so
+weaker than its arg-max play; score and games per opponent):
+
+| iterations | minutes | samples | KL(π‖π_init) | entropy | expl. var | E4 bayes | E5 search | guardian | init |
+|---|---|---|---|---|---|---|---|---|---|
+| 1–12 | 0–11 | 25k | 0.008 | 1.17 | 0.29 | 0.13 (362) | 0.08 (122) | 0.71 (43) | 0.53 (174) |
+| 13–36 | 11–45 | 74k | 0.059 | 1.13 | 0.41 | 0.24 (748) | 0.09 (284) | 0.85 (84) | 0.62 (230) |
+| 37–60 | 45–77 | 123k | 0.102 | 1.08 | 0.45 | 0.27 (735) | 0.13 (314) | 0.78 (62) | 0.64 (108) |
+| 61–84 | 77–114 | 172k | 0.172 | 1.06 | 0.44 | 0.36 (709) | 0.17 (301) | 0.79 (73) | 0.81 (80) |
+| 85–100 | 114–136 | 205k | 0.267 | 0.99 | 0.43 | 0.52 (435) | 0.36 (196) | 0.83 (52) | 0.81 (39) |
+| 101–113 | 136–150 | 231k | 0.285 | 0.95 | 0.43 | 0.49 (342) | 0.31 (141) | 0.69 (48) | 0.90 (20) |
+
+The value loss fell from 1.71 to 0.79 (most of it in the warm-up), the
+belief loss on hidden squares from 0.221 to 0.189.
+
+Arena — the Round 2 protocol: registry-default `bayes` / `search` (not
+the cheaper training configs), arg-max play (T = 0), seed 1 (the same
+game seeds as the init's Round 2 evaluation), 200 colour-balanced games;
+score ± 95 % CI (W/D/L):
+
+| network | vs guardian | vs bayes (E4) | vs search (E5) | head-to-head vs init |
+|---|---|---|---|---|
+| init `models/e5e4-imitation-v2-6x64` | 0.912 ± 0.038 (181/3/16) | 0.412 ± 0.059 (58/49/93) | 0.120 ± 0.041 (16/16/168) | |
+| **PPO `models/ppo-e5e4-v2-6x64`** | **0.948 ± 0.030** (188/3/9) | **0.703 ± 0.060** (131/19/50) | **0.610 ± 0.066** (117/10/73) | **0.575 ± 0.064** (101/28/71, +53 Elo) |
+
+Arg-max strength along the run (snapshots, first 100 of the same game
+seeds; the final network over 200):
+
+| network | samples | vs bayes | vs search |
+|---|---|---|---|
+| init | 0 | 0.412 | 0.120 |
+| snap25 | 51k | 0.400 ± 0.087 | 0.145 ± 0.067 |
+| snap50 | 102k | 0.580 ± 0.090 | 0.280 ± 0.087 |
+| snap75 | 154k | 0.765 ± 0.073 | 0.595 ± 0.095 |
+| snap100 | 205k | 0.725 ± 0.083 | 0.540 ± 0.096 |
+| final (113) | 231k | 0.703 ± 0.060 | 0.610 ± 0.066 |
+
+* **PPO beats its init clearly**: +0.29 vs E4, +0.49 vs E5 (from 12 % to
+  61 %: the network now beats the default E5 search, ~100 ms/move, with
+  one forward pass), +0.04 vs guardian (within the CIs), and 57.5 % head to
+  head (+53 Elo, CI 51–64 %). Shipped as `models/ppo-e5e4-v2-6x64/`
+  (`best.pt`, `summary.json` with the evaluation, `model.json`); the GUI
+  lists it next to the imitation network.
+* **Much of the gain is opponent-specific.** The jump against the engines
+  it trained against (whose fixed, belief-based play it learns to punish
+  — the games got shorter, 59 vs 76 plies against E5) is far larger than
+  head to head. The gains transfer from the cheap training configs to
+  the registry defaults; whether they hold against other opponents
+  (humans, other networks) is open — more diverse opponents (more
+  snapshots, exploiters, other networks) are the next step.
+* The curve flattens after ~150k samples at this β: KL to the init rose
+  to 0.29 nats as β annealed, entropy fell from 1.17 to 0.93. With the
+  per-iteration approx KL at ≤ 0.002 the learning rate is conservative;
+  a larger lr / batch is affordable on faster hardware.
+* Limits of this run: throughput (≈ 29 samples/s on a contended 2-core
+  budget; 231k decisions are ~1 h of imitation data generation), the
+  short horizon (a single run, one seed), and a league of fixed engines
+  plus four recent snapshots.
 
 ### On an Apple-silicon Mac
 
 ```bash
 maturin develop --release && pip install torch       # MPS wheel
-THREADS=8 JOBS=8 ENVS=256 MINUTES=240 scripts/rl_ppo_run.sh
+THREADS=8 JOBS=8 ENVS=256 MINIBATCH=2048 LR=6e-5 MINUTES=240 scripts/rl_ppo_run.sh
 ```
 
-MAC_NOTES
+* `--device auto` picks MPS. Everything on the device is float32 and the
+  actions are sampled on the CPU (NumPy), so no float64 or unsupported
+  sampling ops reach MPS — but the trainer has not been run on a Mac yet
+  (none was available); `DEVICE=cpu` runs the identical code on the CPU.
+* `THREADS` = the number of performance cores: the env's rayon pool and
+  torch's CPU threads (they alternate). The env is CPU-bound — here
+  ≈ 19 ms of env time per learner step with this league (the learner's v2
+  feature belief, E4/E5's own beliefs and search, snapshot moves) — and
+  scales with threads only with enough envs per thread (each step waits
+  for its slowest env): `ENVS` ≥ 32 × `THREADS`.
+* `ENVS=256` × `ROLLOUT=32` = 8,192 samples per iteration (rollout
+  buffers ≈ 26 KB per sample, ~215 MB); with the 4× larger batch use
+  `MINIBATCH=1024`–`2048` and `LR=5e-5`–`1e-4` (this run's
+  per-iteration approx KL of ≤ 0.002 says 3e-5 is conservative); keep
+  `--snapshot-every` so that snapshots come every ~100–200k samples.
+* **Projected throughput** (an estimate, not a measurement): ≈ 45 env
+  steps/s per contended vCPU here, an M-series performance core ~1.5×
+  that, 8 env threads → ~500 env steps/s; the network on MPS (batch-256
+  forward passes, 8k-sample updates) adds ~20–30 % → **~300–500
+  samples/s, 10–17× this run**: the reported 231k samples in ~10 minutes,
+  4–7M in a 4-hour run.
+* `JOBS=8` parallelises the evaluation games (one process each).
+* For a sequence model on raw observations: `VecEnv(..., encoding="raw")`
+  and a model behind `policy.py`'s interface (`batch_from` /
+  `policy_value` with its recurrent / KV state); the trainer's rollout
+  storage of `planes` is the part to generalise.
