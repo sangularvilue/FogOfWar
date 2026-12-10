@@ -894,9 +894,10 @@ struct Cal {
     all_true: usize,
     all_brier: f64,
     all_n: usize,
-    /// By the modelled opponent's family: (decisions, truth in P, Σ ln w,
-    /// events, Σ P_kc).
-    by_opp: BTreeMap<String, [f64; 5]>,
+    /// By the modelled opponent's family: decisions, truth in P, Σ ln w,
+    /// events, Σ P_kc, then the choice-free sums (P attacked, attacked,
+    /// Σ P_kc over all moves, king-capturable moves).
+    by_opp: BTreeMap<String, [f64; 9]>,
     /// Mixture priors: Σ of the final mixture weights and the number of
     /// beliefs, by the modelled opponent's family.
     mix: BTreeMap<String, (Vec<f64>, usize)>,
@@ -923,9 +924,9 @@ impl Cal {
         self.all_brier += o.all_brier;
         self.all_n += o.all_n;
         for (k, v) in &o.by_opp {
-            let e = self.by_opp.entry(k.clone()).or_insert([0.0; 5]);
-            for i in 0..5 {
-                e[i] += v[i];
+            let e = self.by_opp.entry(k.clone()).or_insert([0.0; 9]);
+            for (x, y) in e.iter_mut().zip(v) {
+                *x += y;
             }
         }
         for (k, (w, n)) in &o.mix {
@@ -997,20 +998,24 @@ fn calib_game(
                 kt.probs(b.states(), &all)
             };
             let p = pk[mi];
-            c.att_true += att_true as usize;
-            c.att_p += b
+            let att_p: f64 = b
                 .states()
                 .iter()
                 .zip(b.weights())
                 .filter(|(s, _)| king_capturable(s, us))
                 .map(|(_, w)| w)
-                .sum::<f64>();
+                .sum();
+            c.att_true += att_true as usize;
+            c.att_p += att_p;
+            let (mut all_p, mut all_true) = (0.0, 0.0);
             for (q, &t) in pk.iter().zip(&kc_all) {
-                c.all_p += q;
-                c.all_true += t as usize;
+                all_p += q;
+                all_true += t as u8 as f64;
                 c.all_brier += (q - t as u8 as f64).powi(2);
                 c.all_n += 1;
             }
+            c.all_p += all_p;
+            c.all_true += all_true as usize;
             let y = kc_true as u8 as f64;
             c.events += kc_true as usize;
             c.kc_sum += p;
@@ -1021,7 +1026,7 @@ fn calib_game(
                 c.kc_in += p;
                 c.events_in += kc_true as usize;
             }
-            let e = c.by_opp.entry(opp_label.clone()).or_insert([0.0; 5]);
+            let e = c.by_opp.entry(opp_label.clone()).or_insert([0.0; 9]);
             e[0] += 1.0;
             if let Some(l) = lp {
                 e[1] += 1.0;
@@ -1029,6 +1034,10 @@ fn calib_game(
             }
             e[3] += kc_true as u8 as f64;
             e[4] += p;
+            e[5] += att_p;
+            e[6] += att_true as u8 as f64;
+            e[7] += all_p;
+            e[8] += all_true;
         }
         if lps.iter().all(|x| x.is_some()) {
             common += 1;
@@ -1183,16 +1192,23 @@ fn cmd_calib(args: &Args) {
             1e3 * t.all_brier / t.all_n.max(1) as f64
         );
     }
-    println!("  by modelled opponent: truth∈P / mean ln w(true) / events / ΣP_kc");
+    println!(
+        "  by modelled opponent: truth∈P / mean ln w(true) / events / ΣP_kc \
+         [choice-free: P attacked vs attacked; ΣP_kc all moves vs true]"
+    );
     for (k, t) in tot.iter().enumerate() {
         let mut line = format!("  {:<14}", args.priors[k]);
         for (opp, v) in &t.by_opp {
             line.push_str(&format!(
-                "  {opp}: {:.1}% / {:.3} / {:.0} / {:.1}",
+                "  {opp}: {:.1}% / {:.3} / {:.0} / {:.1} [{:.1} vs {:.0}; {:.0} vs {:.0}]",
                 100.0 * v[1] / v[0].max(1.0),
                 v[2] / v[1].max(1.0),
                 v[3],
-                v[4]
+                v[4],
+                v[5],
+                v[6],
+                v[7],
+                v[8]
             ));
         }
         println!("{line}");
