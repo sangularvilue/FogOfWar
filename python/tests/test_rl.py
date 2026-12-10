@@ -36,7 +36,7 @@ def test_vecenv_construction_and_validation():
     assert env.encoding.startswith("planes") and env.threads == 1
     env = fc.VecEnv(2, {"random": 1.0, "guardian": 3.0}, belief_states=BS)
     assert env.num_planes == fc.NUM_FEATURE_PLANES and env.features["belief_states"] == BS
-    assert dict(env.mix) == {"random": 0.25, "guardian": 0.75}
+    assert dict(env.mix) == {"random": 1.0, "guardian": 3.0}
     env = fc.VecEnv(2, ["random", ("external:me", 2.0)], features_version=1)
     assert env.opponent_names == ["random", "external:me"] and env.external_ids == [1]
     raw = fc.VecEnv(2, "random", encoding="raw")
@@ -197,7 +197,9 @@ def test_vecenv_raw_streams_are_the_learners_observations():
     rng = np.random.default_rng(3)
     out = env.reset()
     raw = out["raw"]
-    assert raw["offsets"].tolist() == list(range(n + 1))  # one observation per env at the start
+    # At the start: White learners have the initial observation, Black
+    # learners also the one after the opponent's first move.
+    assert np.diff(raw["offsets"]).tolist() == [1 if c == fc.WHITE else 2 for c in out["learner_color"]]
     rows = 0
     last_action = [None] * n
     for _ in range(50):
@@ -248,10 +250,7 @@ def test_vecenv_belief_targets_are_labels_of_the_hidden_squares():
     assert lab.shape == hid.shape == (4, 8, 8) and lab.dtype == np.uint8 and hid.dtype == np.bool_
     for i in range(4):
         o = env.learner_observation(i)
-        vis = o.visible
-        if o.observer == fc.BLACK:
-            vis = vis[::-1]
-        assert (hid[i] == ~vis).all()
+        assert (hid[i] == ~o.visible).all()  # both in the learner's orientation
         assert lab[i].max() <= 6
         # Visible enemy pieces carry their label; own pieces are 0.
         for sq, letter in o.visible_enemy_pieces().items():
@@ -293,9 +292,13 @@ def test_league_pfsp_and_snapshots():
         lg.add_snapshot("s3", "dup")
     with pytest.raises(ValueError):
         League({"external:x": 1.0})
+    # The mix plugs into VecEnv.set_opponents.
+    real = League({"random": 1.0, "guardian": 2.0})
+    real.add_snapshot("me", "P")
     env = fc.VecEnv(2, "random", features_version=1)
-    ids = env.set_opponents(lg.mix())
-    assert [env.opponent_names[i] for i in ids] == [k for k, _ in lg.mix()]
+    ids = env.set_opponents(real.mix())
+    assert [env.opponent_names[i] for i in ids] == [k for k, _ in real.mix()]
+    assert env.opponent_names[ids[0]] == "external:me" and ids[0] in env.external_ids
     rows = {r["name"]: r for r in lg.table()}
     assert rows["a"]["games"] == 20 and rows["external:s1"]["active"] is False
 
@@ -391,7 +394,7 @@ def test_ppo_cli_league_and_checkpoints(tmp_path):
         assert np.isfinite(x["loss"]) and x["samples"] == 24 * x["iteration"]
         assert abs(sum(r["weight"] for r in x["league"] if r["active"]) - 1) < 1e-3
     names = {r["name"] for r in its[-1]["league"]}
-    assert {"random", "greedy:temp=1", "external:init", "external:snap1", "external:snap3"} <= names
+    assert {"random", "greedy:temp=1", "external:init", "external:snap1", "external:snap2"} <= names
     assert any(x["external_moves"] > 0 for x in its)
     summary = json.loads((out / "summary.json").read_text())
     assert summary["header"]["features"]["version"] == 2 and summary["summary"]["iterations"] == 3

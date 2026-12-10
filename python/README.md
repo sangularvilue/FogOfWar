@@ -107,6 +107,7 @@ black)` does this for two `Opponent`s.
 | `Belief(color, max_states=100000, seed=0)` — the set of true positions consistent with one player's observations (`fow-belief`) | `update(obs)` (every observation of `color`, in order; anything but an `Observation` raises `TypeError`, the other colour's `ValueError`), `marginals()` → float32 (7,8,8) in the observer's orientation: planes 0–5 P(enemy P..K on the square), 6 P(empty); `len(b)` (positions tracked), `status` (`exact` / `sampled` / `approximate`), `entropy()`, `color`, `ply` |
 | `FeatureEncoder(color=None, version=None, belief_states=None)` — NN features (`docs/FEATURES.md`): v1 32 planes, **v2 (default)** 41 = v1 + belief marginals | `reset(color)`, `observe(obs)` (every observation, in order; GIL released), `planes()` float32 (C,8,8), `planes_u8()` uint8 (the stored training form), `num_planes`, `version`, `version_id`, `belief_states` (v2 belief cap, None for v1), `plane_names`, `config()` → `{version, num_planes, belief_states}`, `belief_info()` → `{len, status, entropy}` (v2), `color`, `ply` |
 | `generate_games(white_specs, black_specs, games, seed=0, threads=0, max_plies=300, opening_random_plies=0, opening_random_prob=1.0, temperature=1.0, game_offset=0, nodes=None, depth=None, features_version=None, belief_states=None)` | parallel engine-vs-engine imitation data → dict of NumPy arrays (see *Training*); GIL released; one core per thread; deterministic per `(seed, game index)` |
+| `VecEnv(num_envs, opponents, seed=0, threads=1, max_plies=300, learner_color=None, features_version=None, belief_states=None, nodes=None, depth=None, encoding="planes")` — batched RL env (`crates/fow-rl`; see *Reinforcement learning*) | `reset(seed=None)`, `step(actions)`, `external_requests()`, `step_external(env, actions)` → results dict `{planes | raw, action_mask, reward, terminated, truncated, learner_color, opponent, ply, episodes}` or None while external opponents must move; `results()`, `belief_targets()` (LABELS only), `set_opponents(mix)`, `opponent_names`, `mix`, `external_ids`, `counters()`, `learner_observation(i)`, `external_observation(i)`, `num_planes`, `features`, `encoding`, `episodes`; GIL released while stepping; deterministic per `(seed, env, episode)` |
 | misc | `render_observation(obs, perspective="observer"/"rotated"/"white", unicode=False)`, `IllegalMoveError` (a `ValueError`), `NUM_PLANES` = 16, `NUM_ACTIONS` = 4672, `NUM_FEATURE_PLANES` = 41, `FEATURES_VERSION` = 2, `FEATURE_VERSIONS` = [1, 2], `FEATURE_PLANE_NAMES` (v2), `feature_plane_names(version)`, `num_feature_planes(version)`, `DEFAULT_BELIEF_STATES` = 20000, `WHITE` = 0, `BLACK` = 1, `START_FEN`, `OBS_BYTES_LEN` |
 
 Conventions:
@@ -451,3 +452,143 @@ planes. `collate(data, idx, value_blend=0)` builds a batch with dense
 2 loss), `value_soft` (B, 3; only with `value_blend > 0`), `belief_target`
 and `belief_mask` (B, 8, 8); `FogDataset` wraps it for a
 `torch.utils.data.DataLoader`.
+
+## Reinforcement learning (PPO, Phase IV)
+
+Code: `crates/fow-rl` (the batched environment, Rust), exposed as
+`fogchess.VecEnv`; `python/fogchess/rl/` (`policy.py` model interface,
+`ppo.py` trainer + CLI, `league.py`); `scripts/rl_ppo_run.sh` reproduces
+the reported run.
+
+### `VecEnv`: N games stepped in Rust
+
+```python
+import fogchess as fc
+env = fc.VecEnv(64, {"bayes:states=30000": 3, "guardian": 1, "external:self": 1},
+                seed=0, threads=2, max_plies=300)          # v2 planes by default
+out = env.reset()
+while True:
+    while out is None:                                    # external opponents to move
+        req = env.external_requests()                     # THEIR planes / masks
+        out = env.step_external(req["env"], my_opponent(req["planes"], req["action_mask"]))
+    actions = my_policy(out["planes"], out["action_mask"])   # (N, C, 8, 8) uint8, (N, 4672) bool
+    labels, hidden = env.belief_targets()                 # optional aux-loss LABELS (never inputs)
+    out = env.step(actions)                               # reward / terminated / truncated / episodes
+```
+
+* **Seats and opponents.** Each env has one *learner* seat (colour
+  `learner_color`: alternating by default, or `"white"`, `"black"`,
+  `"random"`) and an opponent drawn per episode from the weighted mix:
+  registry engine specs (anything `Engine` accepts) are played inside the
+  env; `"external:<label>"` opponents are played by the caller through the
+  two-phase protocol above (self-play, frozen snapshots). `set_opponents`
+  changes the mix for episodes that start later (opponent ids are stable).
+* **Inputs** come from a per-seat encoder fed **only that seat's
+  observations**; the encoder is chosen at construction
+  (`fow_rl::ObsEncoding`, a `SeatEncoder` trait in Rust, so a token encoder
+  can be added without touching the stepping logic):
+  * `encoding="planes"` (default): `FeatureEncoder` planes, v2 (41 planes,
+    `belief_states` cap) or `features_version=1` (32), quantised to uint8
+    exactly like the imitation data (`round(255·v)`).
+  * `encoding="raw"`: for sequence models, the seat's new `Observation`s
+    since its previous decision (oldest first, the one right after its own
+    move included) as a struct of arrays: `offsets` (rows+1) and per
+    observation `observer`, `side_to_move`, `ply`, `visible`, `own` /
+    `enemy_visible` (×6 bitboards, uint64, a1 = bit 0), `own_castling`,
+    `castle_legal`, `ep_square` (255 = none), `last_own_move` (from, to,
+    promotion 1–4 or 255), `outcome` (0 = none, else the reason code).
+* **Rewards** +1 / 0 / −1 for the learner when its episode ends (no
+  shaping); `truncated` = draw by `max_plies`; finished envs restart
+  automatically (the returned inputs are then the next episode's first
+  decision) and `episodes` lists what finished (`env`, `episode`, `color`,
+  `opponent`, `result`, `reason`, `plies`, `learner_moves`).
+* **Isolation.** The env never returns a `Game`. The true board leaves it
+  only through `belief_targets()` — `(label uint8 (N,8,8), hidden bool
+  (N,8,8))` in the learner's orientation, the format of the imitation
+  data's `hidden_label` / `hidden_mask`. `crates/fow-rl/tests/anticheat.rs`
+  builds pairs of games with identical observation streams for the tested
+  seat (learner or external) but different hidden positions and checks
+  that its planes (v1, v2) / raw streams and masks are identical (a
+  control that leaks the labels into the view is caught);
+  `python/tests/test_rl.py` mirrors env games in Python and checks every
+  input against a `FeatureEncoder` fed the seat's own observations.
+* **Parallelism / determinism.** Envs are stepped on a private rayon pool
+  of `threads` threads with the GIL released. Episode `k` of env `i` is a
+  pure function of `(seed, i, k, mix, actions)`: results are identical for
+  any thread count and any number of other envs (`tests/determinism.rs`).
+
+**Throughput** (learner steps/s = one learner move + the opponent's reply;
+random legal learner moves, 64 envs, Linux x86-64 box shared with another
+job; `cargo run --release -p fow-rl --example throughput -- --threads 1,2
+--features 2 --opponents ...`):
+
+THROUGHPUT_TABLE
+
+In the PPO loop (6×64 network acting and the KL reference evaluated on
+every step, 2 cores: 2 env threads, 2 torch threads, alternating) a
+rollout + update runs at **PPO_RATE samples/s**.
+
+### PPO (`python -m fogchess.rl.ppo`)
+
+Actor-critic = the supervised `FogNet` (initialised from a checkpoint,
+e.g. `models/e5e4-imitation-v2-6x64/best.pt`): masked policy logits, scalar
+value `P(win) − P(loss)` from the W/D/L head, the belief head as an
+auxiliary loss on `belief_targets()`. Per iteration:
+
+1. **Rollout**: `--envs` × `--rollout` learner steps; the learner samples
+   its masked softmax (T = 1) on CPU (inverse-CDF in NumPy: no float64 or
+   sampling ops on MPS); the frozen init network is evaluated on the same
+   planes for the KL term; league snapshots play the external seats.
+2. **GAE(λ = 0.95), γ = 1** on the scalar value; a `max_plies` draw is a
+   terminal draw.
+3. **Update** (`--epochs` × `--minibatch`): clipped surrogate (0.2),
+   `--vf-coef` × soft-W/D/L cross-entropy to the λ-return
+   (`(max(R,0), 1−|R|, max(−R,0))`), `−--ent-coef` × entropy,
+   **β · KL(π ‖ π_init)** over the legal actions with β annealed linearly
+   from `--kl-coef` to `--kl-coef-final`, `--belief-coef` × belief
+   cross-entropy on hidden squares; advantages normalised per batch;
+   early stop of the epoch loop at `--target-kl`; gradient clipping.
+   BatchNorm stays in eval mode (the imitation statistics), so the
+   rollout and the optimised policy are the same function. The first
+   `--value-warmup` iterations train only the value and belief heads
+   (`--warmup-lr`; trunk and policy fixed).
+4. **League** (below): snapshot every `--snapshot-every` iterations, new
+   PFSP weights for the next episodes.
+
+Device: `--device auto` picks CUDA, then MPS, then CPU. Outputs in `--out`:
+`log.jsonl` (config + one record per iteration: losses, KL, entropy,
+explained variance, timings, per-opponent results, league table),
+`last.pt` / `best.pt` (= the final network) and `snapshots/snapN.pt` in the
+supervised checkpoint format (they record the feature set, so `NNAgent`,
+`fogchess.nn.evaluate` and the GUI load them unchanged), `summary.json`.
+
+The trainer only talks to the model through `policy.py`'s interface —
+`batch_from(obs, device)`, `policy_value(batch, state=None) -> {"logits",
+"value", ["value_logits"], ["belief"]}`, `rows`, `warmup_parameters` — and
+the `encoding` it consumes (`"planes"` here; a sequence model on
+`encoding="raw"` with recurrent / KV state would plug in there, see the
+module docstring).
+
+### League (`fogchess.rl.league`)
+
+Members: registry engines (`--engines spec@weight ...`) and frozen
+learner snapshots (`external:snapN`, every `--snapshot-every` iterations;
+the `--max-snapshots` most recent are active; `--league-init` adds the
+init network as a pinned snapshot). An episode's opponent is drawn with
+weight `base · max(floor, (1 − s)^power)` (PFSP "hard"), `s` = the
+learner's score over its last 200 games against that member (shrunk to
+0.5 for new members); snapshots together get `--snapshot-share` of the
+base mass. Minimal on purpose: no exploiters, no main-agent population.
+
+### First run (2 CPU cores, 150 minutes)
+
+RUN_RESULTS
+
+### On an Apple-silicon Mac
+
+```bash
+maturin develop --release && pip install torch       # MPS wheel
+THREADS=8 JOBS=8 ENVS=256 MINUTES=240 scripts/rl_ppo_run.sh
+```
+
+MAC_NOTES

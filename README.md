@@ -51,6 +51,7 @@ information set is the next lever. See
 | `crates/fow-agents` | E4 bayes, E5 search, search oracle, full engine registry |
 | `crates/fow-arena` | `fow-arena` CLI: matches, round robins, Elo, anti-cheat, watch a game |
 | `crates/fow-data` | NN feature encoder (v1; v2 = v1 + belief-marginal planes) and training-data generation |
+| `crates/fow-rl` | Batched RL environment `VecEnv` (engine / external opponents, per-seat encoders: planes or raw observation streams) |
 | `crates/fow-py` + `python/fogchess` | Python package (PyO3/maturin): referee, observations, envs, engines, PyTorch training |
 | `tools/reference` | Independent Python rules implementation + dump checker |
 
