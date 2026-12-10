@@ -52,6 +52,17 @@ This asks before it runs `git pull --ff-only`. It then rebuilds the engine,
 reinstalls the package, copies new networks and rewrites the app bundle.
 Your preferences and networks are kept.
 
+**Which branch to follow.** `main` also receives unreviewed work-in-progress
+snapshots while development is going on, so an update from `main` can pull in
+half-finished code. The `stable` branch only moves after the full test suite
+has passed. Switch your checkout to it once:
+
+```bash
+git -C ~/code/FogOfWar fetch origin && git -C ~/code/FogOfWar switch --track origin/stable
+```
+
+From then on `update.sh` pulls `stable`.
+
 ## Networks
 
 Every `*.pt` checkpoint in the models folder (and in sub-folders one level
