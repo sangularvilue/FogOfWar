@@ -202,7 +202,7 @@ from fogchess.nn import gen_data  # noqa: E402
 from fogchess.seq import data as sdata  # noqa: E402
 from fogchess.seq import train as strain  # noqa: E402
 from fogchess.seq.agent import SeqAgent, load_seq_checkpoint  # noqa: E402
-from fogchess.seq.model import SeqConfig, SeqNet, count_parameters  # noqa: E402
+from fogchess.seq.model import SeqConfig, SeqNet, action_to_squares, count_parameters  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -297,7 +297,8 @@ def small_config(**kw):
 
 @pytest.mark.parametrize(
     "kw", [{}, {"decoder_cross": False}, {"belief_head": False}, {"decoder_layers": 2}, {"square_link": True},
-           {"square_link": True, "chunk": 3}])
+           {"square_link": True, "chunk": 3}, {"pair_policy": True},
+           {"square_link": True, "pair_policy": True, "decoder_layers": 2, "decoder_cross": False}])
 def test_incremental_equals_full_sequence(games_dir, kw):
     torch.manual_seed(0)
     _, out, _ = games_dir
@@ -305,10 +306,13 @@ def test_incremental_equals_full_sequence(games_dir, kw):
     kw = dict(kw)
     chunk = kw.pop("chunk", 1)  # observations per extend() call (decisions only at chunk ends)
     m = SeqNet(small_config(**kw)).eval()
-    if kw.get("square_link"):
-        with torch.no_grad():  # make the link matter (it starts near zero)
+    with torch.no_grad():  # make the optional parts matter (they start near zero)
+        if kw.get("square_link"):
             for blk in m.blocks:
                 blk.link.weight.normal_(0, 0.3)
+        if kw.get("pair_policy"):
+            m.pol_q.weight.normal_(0, 0.3)
+            m.pol_k.weight.normal_(0, 0.3)
     streams = [0, 1, 6, 9]
     b = sdata.to_torch(sdata.collate(d, streams))
     with torch.no_grad():
@@ -367,6 +371,22 @@ def test_policy_layout_and_parameter_count():
     logits = small.decide(st)["policy"]
     # logits[(sq * 73) + plane] == plane: the AlphaZero layout from_sq' * 73 + plane.
     assert torch.equal(logits.view(64, 73), torch.arange(73, dtype=torch.float32).expand(64, 73))
+
+
+def test_pair_policy_targets():
+    """The pair term of action a scores (from', to') of its move, in the
+    mover's orientation, for both colours."""
+    m = SeqNet(small_config(pair_policy=True))
+    g = fc.Game()
+    w = g.observation(0)
+    a = w.move_to_action("e2e4")
+    assert int(m.action_pair[a]) == 12 * 64 + 28
+    g.push("e2e4")
+    b = g.observation(1)
+    assert int(m.action_pair[b.move_to_action("e7e5")]) == 12 * 64 + 28  # oriented: e2 -> e4
+    assert int(m.action_pair[b.move_to_action("g8f6")]) == 6 * 64 + 21   # oriented: g1 -> f3
+    to = action_to_squares()
+    assert int((to >= 0).sum()) == 1858  # on-board (from, plane) pairs of the 4672 layout
 
 
 # --------------------------------------------------------------------------

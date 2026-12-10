@@ -22,7 +22,10 @@ Input: token rows of :class:`fogchess.Tokenizer` (int ``(B, T, 8)``; columns
   self-attention among the 64 slots and the decision token, and an MLP.
 * **Heads**: policy — each slot gives the 73 move-type logits of moves
   *from* its square, so ``logits[(sq' * 73) + plane]`` is the AlphaZero
-  action layout (mask illegal actions before any softmax); value — W/D/L
+  action layout (mask illegal actions before any softmax); optional
+  ``pair_policy`` adds a from-slot × to-slot attention score to every
+  action (``q(slot_from) · k(slot_to)``: the move's target square enters
+  the logit directly, e.g. a visible enemy king there); value — W/D/L
   logits from the decision token after the decoder; belief (optional,
   ``belief_head``) — 7 classes per square (empty-or-own, enemy P..K), a
   training-only auxiliary target, never an input.
@@ -72,6 +75,9 @@ class SeqConfig:
     #: Trunk blocks read the block input at the previous token about the
     #: same square (False in checkpoints that predate the option).
     square_link: bool = False
+    #: Policy logits add a from-slot · to-slot attention score (False in
+    #: checkpoints that predate the option).
+    pair_policy: bool = False
     model_type: str = MODEL_TYPE
     token_format_version: int = fc.TOKEN_FORMAT_VERSION
     extra: Dict[str, Any] = field(default_factory=dict)
@@ -82,6 +88,24 @@ class SeqConfig:
     @classmethod
     def from_dict(cls, d: dict) -> "SeqConfig":
         return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
+
+
+_ACTION_TO: Optional[torch.Tensor] = None
+
+
+def action_to_squares() -> torch.Tensor:
+    """int64 ``(4672,)``: the (oriented) target square of every action, -1
+    for actions that leave the board. Read once from fogchess's own action
+    encoding (White's view, where oriented squares are absolute)."""
+    global _ACTION_TO
+    if _ACTION_TO is None:
+        obs = fc.Game().observation(fc.WHITE)
+        to = []
+        for a in range(fc.NUM_ACTIONS):
+            m = obs.action_to_move(a)
+            to.append(-1 if m is None else (ord(m[2]) - ord("a")) + 8 * (int(m[3]) - 1))
+        _ACTION_TO = torch.tensor(to, dtype=torch.long)
+    return _ACTION_TO
 
 
 # --------------------------------------------------------------------------
@@ -305,6 +329,15 @@ class SeqNet(nn.Module):
         self.dec_layers = nn.ModuleList([SlotLayer(cfg) for _ in range(cfg.decoder_layers)])
         self.ln_dec = nn.LayerNorm(d)
         self.policy = nn.Linear(d, PLANES_PER_SQUARE)
+        if cfg.pair_policy:
+            self.pair_dim = d // 2
+            self.pol_q = nn.Linear(d, self.pair_dim)
+            self.pol_k = nn.Linear(d, self.pair_dim)
+            # action -> from * 64 + to (off-board actions: to = 0; never legal)
+            frm = torch.arange(fc.NUM_ACTIONS) // PLANES_PER_SQUARE
+            self.register_buffer("action_pair", frm * 64 + action_to_squares().clamp_min(0), persistent=False)
+        else:
+            self.pol_q = self.pol_k = None
         self.value = nn.Sequential(nn.Linear(d, cfg.value_hidden), nn.GELU(), nn.Linear(cfg.value_hidden, 3))
         self.belief = nn.Linear(d, len(BELIEF_CLASSES)) if cfg.belief_head else None
         self.apply(self._init)
@@ -351,10 +384,12 @@ class SeqNet(nn.Module):
     def _heads(self, z):
         """``z`` (N, 65, d) → policy (N, 4672), value (N, 3), belief (N, 7, 8, 8)."""
         n = z.shape[0]
-        out = {
-            "policy": self.policy(z[:, 1:]).reshape(n, 64 * PLANES_PER_SQUARE),
-            "value": self.value(z[:, 0]),
-        }
+        policy = self.policy(z[:, 1:]).reshape(n, 64 * PLANES_PER_SQUARE)
+        if self.pol_q is not None:
+            zs = z[:, 1:]
+            pair = torch.matmul(self.pol_q(zs), self.pol_k(zs).transpose(1, 2)) / math.sqrt(self.pair_dim)
+            policy = policy + torch.index_select(pair.reshape(n, 64 * 64), 1, self.action_pair)
+        out = {"policy": policy, "value": self.value(z[:, 0])}
         if self.belief is not None:
             out["belief"] = self.belief(z[:, 1:]).permute(0, 2, 1).reshape(n, len(BELIEF_CLASSES), 8, 8)
         return out
