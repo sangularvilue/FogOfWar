@@ -30,6 +30,8 @@ _LAZY = {
     "count_parameters": "model",
     "NNAgent": "agent",
     "load_checkpoint": "agent",
+    "load_agent": "agent",
+    "checkpoint_info": "agent",
     "checkpoint_features": "agent",
     "make_encoder": "agent",
     "FogData": "data",

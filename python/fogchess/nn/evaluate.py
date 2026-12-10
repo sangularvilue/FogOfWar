@@ -15,7 +15,8 @@ against the same opponents with the same seeds for reference.
 ``--jobs N`` plays the games in N worker processes (one torch thread and one
 rayon thread each). Every game is a function of its index and ``--seed``
 only, so the results are identical to ``--jobs 1``. The checkpoint may be of
-either feature version (``NNAgent`` builds the matching encoder).
+either feature version (``NNAgent`` builds the matching encoder) or a
+sequence model (``fogchess.seq``; played by ``SeqAgent``).
 """
 
 from __future__ import annotations
@@ -165,12 +166,12 @@ def _build_player(desc: Dict[str, Any]) -> Any:
     "temperature", "device", "seed"}`` or ``{"kind": "engine", "spec", "seed"}``."""
     if desc["kind"] == "engine":
         return fc.Engine(desc["spec"], seed=desc.get("seed", 0))
-    from .agent import NNAgent, load_checkpoint
+    from .agent import load_agent, load_checkpoint
 
     key = (str(desc["checkpoint"]), str(desc.get("device", "cpu")))
     if key not in _WORKER_MODELS:
         _WORKER_MODELS[key] = load_checkpoint(desc["checkpoint"], desc.get("device", "cpu"))
-    return NNAgent(
+    return load_agent(
         _WORKER_MODELS[key], desc.get("device", "cpu"), desc.get("temperature", 0.0), seed=desc.get("seed")
     )
 
@@ -239,18 +240,17 @@ def build_parser() -> argparse.ArgumentParser:
 def run(args: argparse.Namespace) -> Dict[str, Any]:
     import torch
 
-    from .agent import NNAgent, load_checkpoint
+    from .agent import checkpoint_info, load_agent, load_checkpoint
 
     if args.threads:
         torch.set_num_threads(args.threads)
     games = args.games + (args.games % 2)
     model = load_checkpoint(args.checkpoint, args.device)
-    from .agent import checkpoint_features
 
     name = f"nn(T={args.temperature:g})"
     results: Dict[str, Any] = {
         "checkpoint": str(args.checkpoint),
-        "features": checkpoint_features(model[1]),
+        "features": checkpoint_info(model[1]),
         "temperature": args.temperature,
         "games": games,
         "seed": args.seed,
@@ -277,7 +277,7 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
 
     try:
         for opp in args.opponents:
-            r = match(nn_desc, lambda: NNAgent(model, args.device, args.temperature, seed=args.seed), opp)
+            r = match(nn_desc, lambda: load_agent(model, args.device, args.temperature, seed=args.seed), opp)
             results["nn"][opp] = r
             save()  # partial results survive an interrupted run
             print(fmt(name, opp, r) + f"  [{r['seconds']:.0f}s]", flush=True)

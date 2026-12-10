@@ -7,6 +7,7 @@
 # Environment overrides (defaults = the reported run on 2 CPU cores):
 #   OUT=runs/rl/ppo_e5e4_v2   MINUTES=150   THREADS=2   JOBS=2   DEVICE=auto
 #   ENVS=64   ROLLOUT=32   MINIBATCH=512   LR=3e-5   SEED=1   GAMES=200
+#   INIT=models/e5e4-imitation-v2-6x64/best.pt (start network and KL anchor)
 #
 # League: E4 `bayes` (30k states, base weight 3), guardian (1), E5 `search`
 # (cheap config, 1) inside the env, plus the imitation init (pinned) and the
@@ -36,7 +37,7 @@ MINIBATCH=${MINIBATCH:-512}
 LR=${LR:-3e-5}
 SEED=${SEED:-1}
 GAMES=${GAMES:-200}
-INIT=models/e5e4-imitation-v2-6x64/best.pt
+INIT=${INIT:-models/e5e4-imitation-v2-6x64/best.pt}
 mkdir -p "$OUT" runs/eval
 
 if [[ $STAGE == train || $STAGE == all ]]; then
