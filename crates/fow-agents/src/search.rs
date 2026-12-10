@@ -249,7 +249,11 @@ impl SearchAgent {
                 belief_secs * 1e3,
                 search_secs * 1e3,
                 crate::common::belief_counters(self.tracker.belief())
-            ),
+            ) + if limits.is_deterministic() {
+                ""
+            } else {
+                " time-limited: NOT reproducible"
+            },
         });
         self.last = Some(SearchDecision {
             moves,
