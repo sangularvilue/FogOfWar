@@ -74,11 +74,11 @@ fn search_with_node_limit_passes() {
 #[test]
 fn issearch_passes() {
     let s =
-        "issearch:worlds=8,depth=2,gworlds=6,cands=2,maxcands=3,iters=16,kcworlds=256,states=20000";
+        "issearch:worlds=8,depth=2,gworlds=6,cands=2,maxcands=3,solver=cfr,iters=16,kcworlds=256,states=20000";
     let r = run(s, s, &cfg(60, 13, "greedy:temp=1"));
     check(&r, 35, 90);
-    // Soft opponent model, fixed-reply solver, subgame value replacing PIMC.
-    let s = "issearch:worlds=6,depth=1,gworlds=5,cands=2,solver=fixed,gmode=replace,soft=0.3,\
+    // Fixed-reply solver, subgame value replacing PIMC.
+    let s = "issearch:worlds=6,depth=1,gworlds=5,cands=2,solver=fixed,gmode=replace,kcflat=0.5,\
              kcworlds=64,states=5000,temp=0.02";
     let r = run(s, s, &cfg(30, 17, "guardian:temp=0.5"));
     check(&r, 15, 30);
@@ -87,10 +87,10 @@ fn issearch_passes() {
 #[test]
 fn issearch_is_thread_count_independent() {
     // Branch A with 1 worker, branch B with 3: bit-identical policies.
-    let a = "issearch:worlds=10,depth=2,gworlds=8,cands=2,maxcands=4,iters=12,kcworlds=64,\
-             states=5000,soft=0.2,threads=1";
-    let b = "issearch:worlds=10,depth=2,gworlds=8,cands=2,maxcands=4,iters=12,kcworlds=64,\
-             states=5000,soft=0.2,threads=3";
+    let a = "issearch:worlds=10,depth=2,gworlds=8,cands=2,maxcands=4,solver=cfr,iters=12,\
+             kcworlds=64,states=5000,soft=0.2,threads=1";
+    let b = "issearch:worlds=10,depth=2,gworlds=8,cands=2,maxcands=4,solver=cfr,iters=12,\
+             kcworlds=64,states=5000,soft=0.2,threads=3";
     let r = run(a, b, &cfg(30, 19, "guardian:temp=0.5"));
     check(&r, 15, 30);
 }

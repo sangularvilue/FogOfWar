@@ -17,10 +17,16 @@
 //!    as an observation-grouped subgame on `gworlds` posterior worlds
 //!    ([`crate::isgame`]): the opponent replies knowing the world, we pick
 //!    one follow-up per observation we would actually receive. This removes
-//!    PIMC's strategy fusion at our next move. With `gmode=gap` the move's
-//!    safe value is the PIMC value minus the subgame's fusion gap
-//!    (`pimc_on_table − subgame value`, measured on the same leaves); with
-//!    `gmode=replace` it is the subgame value itself.
+//!    PIMC's strategy fusion at our next move. `solver=cfr` (default): the
+//!    subgame is solved by CFR+ with the opponent playing
+//!    `(1 − soft)·σ + soft·π_prior` (σ its CFR strategy, π_prior the
+//!    belief's opponent move model, `soft` = 0.3; a pure best responder,
+//!    `soft=0`, measured as too pessimistic); `solver=fixed`: the opponent
+//!    plays its PIMC reply in every world and we best-respond per
+//!    observation. With `gmode=gap` the move's safe value is the PIMC value
+//!    minus the subgame's fusion gap (`pimc_on_table − subgame value`,
+//!    measured on the same leaves); with `gmode=replace` it is the subgame
+//!    value itself.
 //! 5. score = Q − `lambda`·P_kc; moves outside the evaluated set are capped
 //!    below the worst evaluated one; policy = softmax(score/`temp`) mixed
 //!    with `mix` uniform.
@@ -156,11 +162,11 @@ engine_config! {
         gworlds: usize = 32, "worlds of the observation-grouped subgames (0 = no subgames: PIMC only)";
         cands: usize = 4, "root moves (best PIMC scores first) solved as subgames";
         maxcands: usize = 8, "... continuing up to this many while an unsolved move's PIMC score beats the best subgame score";
-        solver: Solver = Solver::Cfr, "subgame solution: fixed (PIMC replies, our best response per observation) | cfr";
-        iters: usize = 128, "CFR+ iterations per subgame";
-        gval: GVal = GVal::Mid, "CFR value: lower (opponent best response) | mid | upper (our best response)";
+        solver: Solver = Solver::Cfr, "subgame solution: cfr (CFR+; the opponent knows the world) | fixed (the opponent plays its PIMC reply in every world, we best-respond per observation)";
+        iters: usize = 128, "CFR+ iterations per subgame (solver=cfr)";
+        gval: GVal = GVal::Mid, "CFR value (solver=cfr): lower (opponent best response) | mid | upper (our best response)";
         gmode: GMode = GMode::Gap, "gap: PIMC value minus the subgame's fusion gap | replace: subgame value";
-        soft: f32 = 0.0, "weight of the belief's opponent move model in the subgame opponent's play (0 = best responder)";
+        soft: f32 = 0.3, "solver=cfr: weight of the belief's opponent move model in the subgame opponent's play (0 = best responder)";
         gmargin: i32 = 150, "subgame leaves: follow-ups more than this many cp below the best get fail-soft upper bounds instead of exact values (0 = all exact)";
         gext: bool = false, "subgame leaves: danger extensions as in the PIMC search (false: follow-up + quiescence only)";
         kcworlds: usize = 65536, "states for P(king capturable): all of P if |P| <= kcworlds, else a weighted sample";
@@ -730,13 +736,21 @@ mod tests {
         out
     }
 
-    /// Strip the wall-clock fields.
+    /// Strip the wall-clock fields (and make the NaN bounds of
+    /// `solver=fixed` comparable).
     fn untimed(mut v: Vec<IsDecision>) -> Vec<IsDecision> {
         for d in v.iter_mut() {
             d.belief_secs = 0.0;
             d.kc_secs = 0.0;
             d.pimc_secs = 0.0;
             d.subgame_secs = 0.0;
+            for s in d.subgames.iter_mut() {
+                for x in [&mut s.lower, &mut s.upper] {
+                    if x.is_nan() {
+                        *x = -1.0;
+                    }
+                }
+            }
         }
         v
     }
@@ -745,10 +759,21 @@ mod tests {
     fn decisions_do_not_depend_on_thread_count() {
         let spec = "issearch:worlds=12,depth=2,gworlds=10,cands=3,maxcands=5,iters=16,states=5000";
         let opp = "search:worlds=8,depth=1,states=5000";
+        // Both solvers (CFR with a soft opponent on even seeds).
         let games = |threads: usize| -> Vec<IsDecision> {
             (3..6)
                 .flat_map(|seed| {
-                    untimed(play(&format!("{spec},threads={threads}"), opp, seed, 100))
+                    let solver = if seed % 2 == 0 {
+                        "solver=cfr,soft=0.2"
+                    } else {
+                        "solver=fixed"
+                    };
+                    untimed(play(
+                        &format!("{spec},{solver},threads={threads}"),
+                        opp,
+                        seed,
+                        100,
+                    ))
                 })
                 .collect()
         };
@@ -765,7 +790,7 @@ mod tests {
     #[test]
     fn subgames_are_bounded_by_pimc_and_respect_the_candidate_rule() {
         let d = play(
-            "issearch:worlds=16,depth=3,gworlds=12,cands=2,maxcands=6,iters=32,states=5000,solver=cfr,gval=lower",
+            "issearch:worlds=16,depth=3,gworlds=12,cands=2,maxcands=6,iters=32,states=5000,solver=cfr,soft=0,gval=lower",
             "guardian:temp=0.5",
             5,
             50,
