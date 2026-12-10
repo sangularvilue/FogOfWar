@@ -1,15 +1,17 @@
 //! Information isolation of the feature encoder (DESIGN.md §5): an agent
 //! whose policy is a hash of its feature planes must pass the anti-cheat
 //! harness — i.e. the planes are identical whenever the player's observation
-//! streams are, even though the hidden states differ. A deliberately
-//! cheating extra-plane provider must be caught.
+//! streams are, even though the hidden states differ. This is checked for
+//! v1 and for v2 (whose belief planes run a belief tracker on the
+//! observation stream). A deliberately cheating extra-plane provider must be
+//! caught, on top of v1 and of v2.
 
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
 use fow_core::rng::Rng;
 use fow_core::{Color, Move, Observation, Position};
-use fow_data::{ExtraPlanes, FeatureEncoder};
+use fow_data::{ExtraPlanes, FeatureConfig, FeatureEncoder};
 use fow_engine::anticheat::{check_with, AntiCheatConfig, Branch};
 use fow_engine::{make_agent, Agent, Limits};
 
@@ -75,12 +77,31 @@ fn config() -> AntiCheatConfig {
     }
 }
 
+/// Small belief cap for test speed (the v2 planes are a pure function of
+/// the stream for any cap; a small cap also exercises resampling).
+fn v2() -> FeatureConfig {
+    FeatureConfig::v2(1_500)
+}
+
 #[test]
 fn feature_planes_depend_only_on_the_observation_stream() {
     let mut make = |_: Branch| -> Box<dyn Agent> {
-        Box::new(FeatureHashAgent::new(Box::new(FeatureEncoder::new)))
+        Box::new(FeatureHashAgent::new(Box::new(FeatureEncoder::v1)))
     };
     let r = check_with("feature-hash", &mut make, &config(), &mut |_, _| {});
+    println!("{}", r.summary());
+    assert!(r.passed(), "{}", r.summary());
+    assert!(r.decisions_diverged >= 50, "{}", r.summary());
+}
+
+#[test]
+fn v2_belief_planes_depend_only_on_the_observation_stream() {
+    let mut make = |_: Branch| -> Box<dyn Agent> {
+        Box::new(FeatureHashAgent::new(Box::new(|c| {
+            FeatureEncoder::with_config(c, &v2())
+        })))
+    };
+    let r = check_with("feature-hash-v2", &mut make, &config(), &mut |_, _| {});
     println!("{}", r.summary());
     assert!(r.passed(), "{}", r.summary());
     assert!(r.decisions_diverged >= 50, "{}", r.summary());
@@ -112,14 +133,13 @@ impl ExtraPlanes for Peek {
     }
 }
 
-#[test]
-fn harness_catches_a_peeking_extra_plane() {
+fn peeking_is_caught(features: FeatureConfig) {
     let truths: [Truth; 2] = [Arc::default(), Arc::default()];
     let t = truths.clone();
     let mut make = move |b: Branch| -> Box<dyn Agent> {
         let truth = t[b as usize].clone();
         Box::new(FeatureHashAgent::new(Box::new(move |c| {
-            FeatureEncoder::new(c).with_extra(Box::new(Peek(truth.clone())))
+            FeatureEncoder::with_config(c, &features).with_extra(Box::new(Peek(truth.clone())))
         })))
     };
     let mut hook = |b: Branch, g: &fow_core::Game| {
@@ -128,4 +148,14 @@ fn harness_catches_a_peeking_extra_plane() {
     let r = check_with("peek", &mut make, &config(), &mut hook);
     println!("{}", r.summary());
     assert!(r.mismatches > 0, "cheating features not detected: {}", r.summary());
+}
+
+#[test]
+fn harness_catches_a_peeking_extra_plane() {
+    peeking_is_caught(FeatureConfig::v1());
+}
+
+#[test]
+fn harness_catches_a_peeking_extra_plane_on_v2() {
+    peeking_is_caught(v2());
 }

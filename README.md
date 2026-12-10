@@ -42,7 +42,7 @@ for every sweep (depth, worlds, prior, belief size) and the loss diagnosis.
 | `crates/fow-engine` | `Agent` trait, heuristic engines E0–E3, observation memory, anti-cheat harness |
 | `crates/fow-agents` | E4 bayes, E5 search, search oracle, full engine registry |
 | `crates/fow-arena` | `fow-arena` CLI: matches, round robins, Elo, anti-cheat, watch a game |
-| `crates/fow-data` | NN feature encoder and training-data generation |
+| `crates/fow-data` | NN feature encoder (v1; v2 = v1 + belief-marginal planes) and training-data generation |
 | `crates/fow-py` + `python/fogchess` | Python package (PyO3/maturin): referee, observations, envs, engines, PyTorch training |
 | `tools/reference` | Independent Python rules implementation + dump checker |
 

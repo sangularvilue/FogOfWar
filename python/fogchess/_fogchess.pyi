@@ -17,9 +17,11 @@ WHITE: int  # 0
 BLACK: int  # 1
 START_FEN: str
 OBS_BYTES_LEN: int  # 115
-NUM_FEATURE_PLANES: int  # 32 (FeatureEncoder v1)
-FEATURES_VERSION: int  # 1
-FEATURE_PLANE_NAMES: list[str]
+NUM_FEATURE_PLANES: int  # 41 (FeatureEncoder v2, the latest version)
+FEATURES_VERSION: int  # 2
+FEATURE_VERSIONS: list[int]  # [1, 2]
+FEATURE_PLANE_NAMES: list[str]  # of the latest version
+DEFAULT_BELIEF_STATES: int  # 20000 (v2 feature-belief cap)
 __version__: str
 
 class IllegalMoveError(ValueError):
@@ -225,16 +227,24 @@ class Belief:
     def entropy(self) -> float: ...
 
 class FeatureEncoder:
-    """NN input features (v1, docs/FEATURES.md) from one player's own
-    observation stream: reset(color), then observe(obs) for every observation."""
+    """NN input features (docs/FEATURES.md) from one player's own
+    observation stream: reset(color), then observe(obs) for every observation.
+    version 1: 32 planes; version 2 (default): v1 + 9 belief planes from a
+    belief tracker (cap belief_states) on the same stream."""
 
-    def __init__(self, color: Optional[int] = None) -> None: ...
+    def __init__(
+        self, color: Optional[int] = None, version: Optional[int] = None, belief_states: Optional[int] = None
+    ) -> None: ...
     def reset(self, color: int) -> None: ...
     def observe(self, obs: Observation) -> None: ...
     def planes(self) -> npt.NDArray[np.float32]:
-        """Float32 (NUM_FEATURE_PLANES, 8, 8), observer orientation."""
+        """Float32 (num_planes, 8, 8), observer orientation."""
     def planes_u8(self) -> npt.NDArray[np.uint8]:
         """round(planes() * 255) — the form stored by generate_games."""
+    def config(self) -> dict[str, Any]:
+        """{"version", "num_planes", "belief_states"} (what checkpoints record)."""
+    def belief_info(self) -> Optional[dict[str, Any]]:
+        """v2: {"len", "status", "entropy"} of the feature belief; None for v1."""
     @property
     def num_planes(self) -> int: ...
     @property
@@ -242,9 +252,16 @@ class FeatureEncoder:
     @property
     def version_id(self) -> str: ...
     @property
+    def belief_states(self) -> Optional[int]: ...
+    @property
+    def plane_names(self) -> list[str]: ...
+    @property
     def color(self) -> Optional[int]: ...
     @property
     def ply(self) -> Optional[int]: ...
+
+def feature_plane_names(version: Optional[int] = None) -> list[str]: ...
+def num_feature_planes(version: Optional[int] = None) -> int: ...
 
 def generate_games(
     white_specs: list[str],
@@ -259,6 +276,8 @@ def generate_games(
     game_offset: int = 0,
     nodes: Optional[int] = None,
     depth: Optional[int] = None,
+    features_version: Optional[int] = None,
+    belief_states: Optional[int] = None,
 ) -> dict[str, Any]:
     """Engine-vs-engine imitation data: per-decision and per-game NumPy
     arrays plus metadata (see python/README.md, "Data format")."""

@@ -8,6 +8,11 @@ the training data) and the network sees ``planes_u8()`` — exactly the
 quantised planes it was trained on, converted by the same ``x / 255`` in
 :meth:`FogNet.forward`. Passing anything but an ``Observation`` raises
 ``TypeError``.
+
+The encoder is built from the checkpoint's metadata
+(:func:`checkpoint_features`): feature version 1 (32 planes) or 2 (41
+planes; with the belief cap used for the training data), so networks of
+either version keep working.
 """
 
 from __future__ import annotations
@@ -23,20 +28,54 @@ import fogchess as fc
 from .model import FogNet, ModelConfig, VALUE_CLASSES
 
 
+def checkpoint_features(ckpt: Dict[str, Any]) -> Dict[str, Any]:
+    """``{"version", "num_planes", "belief_states"}`` of the features a
+    checkpoint was trained on (older checkpoints: from ``model_config``;
+    v2 without a recorded cap: ``fogchess.DEFAULT_BELIEF_STATES``).
+
+    Raises ``ValueError`` if this build cannot compute them."""
+    mc = ckpt.get("model_config", {}) or {}
+    feats = dict(ckpt.get("features") or {})
+    version = int(feats.get("version", mc.get("features_version", 1)))
+    num_planes = int(feats.get("num_planes", mc.get("in_planes", 0)))
+    belief_states = feats.get("belief_states", mc.get("belief_states"))
+    if version not in fc.FEATURE_VERSIONS:
+        raise ValueError(
+            f"trained on feature set v{version}; this build computes {', '.join(f'v{v}' for v in fc.FEATURE_VERSIONS)}"
+        )
+    if num_planes != fc.num_feature_planes(version):
+        raise ValueError(
+            f"trained on {num_planes} planes but feature set v{version} has {fc.num_feature_planes(version)}"
+        )
+    if version >= 2:
+        belief_states = int(belief_states) if belief_states else int(fc.DEFAULT_BELIEF_STATES)
+    else:
+        belief_states = None
+    return {"version": version, "num_planes": num_planes, "belief_states": belief_states}
+
+
+def make_encoder(ckpt: Dict[str, Any], belief_states: Optional[int] = None) -> fc.FeatureEncoder:
+    """A fresh :class:`fogchess.FeatureEncoder` matching ``ckpt``
+    (``belief_states`` overrides the recorded v2 belief cap)."""
+    f = checkpoint_features(ckpt)
+    if f["version"] >= 2:
+        return fc.FeatureEncoder(version=f["version"], belief_states=belief_states or f["belief_states"])
+    return fc.FeatureEncoder(version=f["version"])
+
+
 def load_checkpoint(path: Union[str, os.PathLike], device: Any = "cpu") -> Tuple[FogNet, Dict[str, Any]]:
     """Loads a ``train.py`` checkpoint; returns ``(model in eval mode, checkpoint dict)``.
 
-    Refuses checkpoints whose feature version / plane count differs from
-    what this build's :class:`fogchess.FeatureEncoder` computes."""
+    Refuses checkpoints whose feature set this build cannot compute
+    (:func:`checkpoint_features`)."""
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
     if ckpt.get("format") != "fogchess-nn":
         raise ValueError(f"{path}: not a fogchess-nn checkpoint")
     cfg = ModelConfig.from_dict(ckpt["model_config"])
-    if cfg.features_version != fc.FEATURES_VERSION or cfg.in_planes != fc.NUM_FEATURE_PLANES:
-        raise ValueError(
-            f"{path}: trained on feature set v{cfg.features_version} ({cfg.in_planes} planes) but this "
-            f"build computes v{fc.FEATURES_VERSION} ({fc.NUM_FEATURE_PLANES} planes)"
-        )
+    try:
+        checkpoint_features(ckpt)
+    except ValueError as e:
+        raise ValueError(f"{path}: {e}") from None
     model = FogNet(cfg)
     model.load_state_dict(ckpt["state_dict"])
     model.to(device).eval()
@@ -59,6 +98,8 @@ class NNAgent:
       from :func:`load_checkpoint` (to share one model between agents).
     * ``temperature``: 0 plays the arg-max legal action; ``T > 0`` samples
       ``softmax(logits / T)`` over the legal actions with the agent's seeded RNG.
+    * ``belief_states``: v2 networks only — override the feature-belief cap
+      recorded in the checkpoint (default: the training-time cap).
     """
 
     def __init__(
@@ -68,6 +109,7 @@ class NNAgent:
         temperature: float = 0.0,
         seed: Optional[int] = None,
         name: Optional[str] = None,
+        belief_states: Optional[int] = None,
     ):
         if isinstance(checkpoint, tuple):
             self.model, self.ckpt = checkpoint
@@ -77,7 +119,9 @@ class NNAgent:
         self.device = torch.device(device)
         self.temperature = float(temperature)
         self.seed = seed
-        self.encoder = fc.FeatureEncoder()
+        self.features = checkpoint_features(self.ckpt)
+        self._belief_states = belief_states
+        self.encoder = make_encoder(self.ckpt, belief_states)
         self.color: Optional[int] = None
         self._rng = np.random.default_rng(seed)
         self._last: Optional[fc.Observation] = None
@@ -155,7 +199,8 @@ class NNAgent:
         if self._last_out is None:
             return None
         v = self._last_out["value"]
-        return {"value": float(v[0] + 0.5 * v[1]), "belief_size": None, "notes": ""}
+        b = self.encoder.belief_info()
+        return {"value": float(v[0] + 0.5 * v[1]), "belief_size": b["len"] if b else None, "notes": ""}
 
     def __repr__(self) -> str:
         return f"NNAgent({self.name})"

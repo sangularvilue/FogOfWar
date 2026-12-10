@@ -9,6 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::agents::build_agent;
+use crate::features::feature_config;
 
 fn put<'py, T: numpy::Element>(d: &Bound<'py, PyDict>, key: &str, v: Vec<T>) -> PyResult<()> {
     d.set_item(key, PyArray1::from_vec(d.py(), v))
@@ -49,10 +50,14 @@ fn records_dict<'py>(py: Python<'py>, r: Records) -> PyResult<Bound<'py, PyDict>
 
 /// `generate_games(white_specs, black_specs, games, seed=0, threads=0,
 /// max_plies=300, opening_random_plies=0, opening_random_prob=1.0,
-/// temperature=1.0, game_offset=0, nodes=None, depth=None) -> dict`
+/// temperature=1.0, game_offset=0, nodes=None, depth=None,
+/// features_version=None, belief_states=None) -> dict`
 ///
 /// Plays `games` engine-vs-engine games on `threads` threads (0 = all
-/// cores) and records every decision of both players. Per game, White's
+/// cores; each thread runs its games and their belief trackers on one core)
+/// and records every decision of both players. `features_version` /
+/// `belief_states` select the recorded `FeatureEncoder` planes (default:
+/// v2 with `DEFAULT_BELIEF_STATES`). Per game, White's
 /// and Black's specs are drawn uniformly from the two lists. Each of the
 /// first `opening_random_plies` plies is a uniformly random legal move with
 /// probability `opening_random_prob`; other moves are drawn from the
@@ -77,7 +82,8 @@ fn records_dict<'py>(py: Python<'py>, r: Records) -> PyResult<Bound<'py, PyDict>
 /// `game_reason` uint8 (1/2 White/Black captured the king, 3 fifty-move,
 /// 4 repetition, 5 no legal moves, 6 max plies), `game_plies` uint16.
 /// Metadata: `specs`, `agent_names` (lists of str), `features_version`,
-/// `num_planes`, `threads` (int), `seconds` (float).
+/// `num_planes`, `belief_states` (int or None), `feature_id` (str),
+/// `threads` (int), `seconds` (float).
 #[pyfunction]
 #[pyo3(signature = (
     white_specs,
@@ -91,7 +97,9 @@ fn records_dict<'py>(py: Python<'py>, r: Records) -> PyResult<Bound<'py, PyDict>
     temperature = 1.0,
     game_offset = 0,
     nodes = None,
-    depth = None
+    depth = None,
+    features_version = None,
+    belief_states = None
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn generate_games<'py>(
@@ -108,7 +116,10 @@ pub fn generate_games<'py>(
     game_offset: u64,
     nodes: Option<u64>,
     depth: Option<u32>,
+    features_version: Option<u32>,
+    belief_states: Option<usize>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let features = feature_config(features_version, belief_states)?;
     let cfg = DatagenConfig {
         white_specs,
         black_specs,
@@ -125,6 +136,7 @@ pub fn generate_games<'py>(
             depth,
             time_ms: None,
         },
+        features,
     };
     let (records, stats) = py
         .detach(|| generate(&cfg, &build_agent))
@@ -135,8 +147,10 @@ pub fn generate_games<'py>(
     let d = records_dict(py, records)?;
     d.set_item("specs", specs)?;
     d.set_item("agent_names", names)?;
-    d.set_item("features_version", fow_data::FEATURES_VERSION)?;
+    d.set_item("features_version", features.version)?;
     d.set_item("num_planes", num_planes)?;
+    d.set_item("belief_states", features.belief_cap())?;
+    d.set_item("feature_id", features.describe())?;
     d.set_item("threads", stats.threads)?;
     d.set_item("seconds", stats.seconds)?;
     Ok(d)

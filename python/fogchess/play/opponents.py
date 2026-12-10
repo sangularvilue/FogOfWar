@@ -204,6 +204,12 @@ def describe_checkpoint(path: Path) -> Tuple[str, Dict[str, Any]]:
         if specs:
             parts.append("imitates " + ", ".join(map(str, specs)))
             details["teachers"] = list(map(str, specs))
+        fv = (header.get("features") or {}).get("version", mc.get("features_version"))
+        if isinstance(fv, int):
+            # The network builds the matching encoder itself (NNAgent); v2
+            # inputs include belief marginals.
+            parts.append(f"features v{fv}")
+            details["features_version"] = fv
         final = summary.get("final") or {}
         if isinstance(final.get("policy_top1"), (int, float)):
             details["policy_top1"] = round(float(final["policy_top1"]), 3)

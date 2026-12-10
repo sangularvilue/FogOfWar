@@ -103,11 +103,11 @@ black)` does this for two `Opponent`s.
 | `SingleAgentEnv(opponent=None, agent_color=0, max_plies=None, fen=None, illegal_action="raise")` | `reset(seed=None, options=None)`, `step(a)`, `agent_color`, `legal_action_mask()`, `render()`, `referee`; info: `legal_action_mask`, `to_play`, `ply`, `agent_color`, `outcome`, `new_observations`, `illegal_action` |
 | `SingleAgentGymEnv(...)` (needs gymnasium; also `gymnasium.make("fogchess/FogChess-v0")`) | obs `{"planes": Box(16,8,8), "action_mask": MultiBinary(4672)}`, `Discrete(4672)`, `action_masks()`, `info["observation"]` |
 | agents | `Opponent` protocol (`reset(color, seed)`, `observe(obs)`, `act(obs) -> int`), `RandomOpponent(seed)`, `CallableOpponent(fn)`, `as_opponent(x)`, `play_game(white, black, fen=, max_plies=, seed=) -> Game` |
-| `Engine(spec, seed=0, nodes=None, depth=None, time_ms=None)` — Rust engines (`engine_names()`: random, greedy, scout, guardian; `engine_help()` lists parameters; `engine_info()` → `[{name, id, summary, params: [{key, default, help}]}]`, all from the one registry `build_agent` uses) | `Opponent` protocol: `reset(color, seed=None)`, `observe(obs)`, `act(obs) -> int`; `policy(obs)` → float32 (4672,) dense, `policy_moves(obs)` → `[(uci, p)]`, `last_info()` → `{value, belief_size, notes}` or None, `name`, `spec`, `seed`, `color`, `limits` → `{nodes, depth, time_ms}`. Accepts **only** `Observation`s (a `Game` raises `TypeError`); `act`/`policy` first feed `obs` if it is new |
+| `Engine(spec, seed=0, nodes=None, depth=None, time_ms=None)` — Rust engines (`engine_names()`: random, greedy, scout, guardian, bayes (E4), search (E5); `engine_help()` lists parameters; `engine_info()` → `[{name, id, summary, params: [{key, default, help}]}]`, all from the one registry `build_agent` uses) | `Opponent` protocol: `reset(color, seed=None)`, `observe(obs)`, `act(obs) -> int`; `policy(obs)` → float32 (4672,) dense, `policy_moves(obs)` → `[(uci, p)]`, `last_info()` → `{value, belief_size, notes}` or None, `name`, `spec`, `seed`, `color`, `limits` → `{nodes, depth, time_ms}`. Accepts **only** `Observation`s (a `Game` raises `TypeError`); `act`/`policy` first feed `obs` if it is new |
 | `Belief(color, max_states=100000, seed=0)` — the set of true positions consistent with one player's observations (`fow-belief`) | `update(obs)` (every observation of `color`, in order; anything but an `Observation` raises `TypeError`, the other colour's `ValueError`), `marginals()` → float32 (7,8,8) in the observer's orientation: planes 0–5 P(enemy P..K on the square), 6 P(empty); `len(b)` (positions tracked), `status` (`exact` / `sampled` / `approximate`), `entropy()`, `color`, `ply` |
-| `FeatureEncoder(color=None)` — NN features v1 (`docs/FEATURES.md`) | `reset(color)`, `observe(obs)` (every observation, in order), `planes()` float32 (32,8,8), `planes_u8()` uint8 (the stored training form), `num_planes`, `version`, `version_id`, `color`, `ply` |
-| `generate_games(white_specs, black_specs, games, seed=0, threads=0, max_plies=300, opening_random_plies=0, opening_random_prob=1.0, temperature=1.0, game_offset=0, nodes=None, depth=None)` | parallel engine-vs-engine imitation data → dict of NumPy arrays (see *Training*); GIL released; deterministic per `(seed, game index)` |
-| misc | `render_observation(obs, perspective="observer"/"rotated"/"white", unicode=False)`, `IllegalMoveError` (a `ValueError`), `NUM_PLANES` = 16, `NUM_ACTIONS` = 4672, `NUM_FEATURE_PLANES` = 32, `FEATURES_VERSION` = 1, `FEATURE_PLANE_NAMES`, `WHITE` = 0, `BLACK` = 1, `START_FEN`, `OBS_BYTES_LEN` |
+| `FeatureEncoder(color=None, version=None, belief_states=None)` — NN features (`docs/FEATURES.md`): v1 32 planes, **v2 (default)** 41 = v1 + belief marginals | `reset(color)`, `observe(obs)` (every observation, in order; GIL released), `planes()` float32 (C,8,8), `planes_u8()` uint8 (the stored training form), `num_planes`, `version`, `version_id`, `belief_states` (v2 belief cap, None for v1), `plane_names`, `config()` → `{version, num_planes, belief_states}`, `belief_info()` → `{len, status, entropy}` (v2), `color`, `ply` |
+| `generate_games(white_specs, black_specs, games, seed=0, threads=0, max_plies=300, opening_random_plies=0, opening_random_prob=1.0, temperature=1.0, game_offset=0, nodes=None, depth=None, features_version=None, belief_states=None)` | parallel engine-vs-engine imitation data → dict of NumPy arrays (see *Training*); GIL released; one core per thread; deterministic per `(seed, game index)` |
+| misc | `render_observation(obs, perspective="observer"/"rotated"/"white", unicode=False)`, `IllegalMoveError` (a `ValueError`), `NUM_PLANES` = 16, `NUM_ACTIONS` = 4672, `NUM_FEATURE_PLANES` = 41, `FEATURES_VERSION` = 2, `FEATURE_VERSIONS` = [1, 2], `FEATURE_PLANE_NAMES` (v2), `feature_plane_names(version)`, `num_feature_planes(version)`, `DEFAULT_BELIEF_STATES` = 20000, `WHITE` = 0, `BLACK` = 1, `START_FEN`, `OBS_BYTES_LEN` |
 
 Conventions:
 
@@ -194,7 +194,11 @@ work without it.
 `FeatureEncoder` planes computed from the player's own observation stream —
 by the same Rust code at data-generation time and at play time (`NNAgent`
 feeds `planes_u8()`, exactly what was stored). The true board appears only
-as the belief-head *label*. See `docs/FEATURES.md` for the 32 planes.
+as the belief-head *label*. See `docs/FEATURES.md` for the planes: v1 (32)
+and v2 (41 = v1 + 9 planes of a belief tracker run on the same
+observation stream; the default). Data and checkpoints record the feature
+set; `NNAgent` and the GUI build the matching encoder from the checkpoint,
+so v1 and v2 networks both work.
 
 ### Setup
 
@@ -221,9 +225,31 @@ python -m fogchess.nn.gen_data --out runs/data/gg3k --games 3000 \
   plies is a uniformly random legal move with probability P (the teacher's
   policy is still recorded as the target; such records have `random_move=1`).
 * `--temperature`: 1 samples the teacher's policy, 0 plays its arg-max.
-* Deterministic per `(seed, game index)`, independent of `--threads`;
+* `--features 1|2` (default 2) and `--belief-states N` (v2 feature-belief
+  cap, default 20 000): the recorded planes. v2 data contains v1: train
+  either from it (`train.py --features 1|2`).
+* Deterministic per `(seed, game index)`, independent of `--threads`
+  (each thread plays its games, beliefs included, on one core);
   `--resume` continues an interrupted run. Throughput: ~200k decisions/s on
-  4 cores with the heuristic teachers (3000 games ≈ 152k decisions in 4 s).
+  4 cores with the heuristic teachers and v1 features (3000 games ≈ 152k
+  decisions in 4 s); with E5/E4 teachers see *Round 2* below.
+
+Strong teachers (E5 `search`, E4 `bayes`; their `AgentInfo.value` — the
+win probability of the chosen move — is stored in `value`):
+
+```bash
+python -m fogchess.nn.gen_data --out runs/data/e5e4_v2 --games 6000 --threads 3 \
+    --teachers search:worlds=16,kcworlds=256,states=30000 search:worlds=16,kcworlds=256,states=30000 \
+               bayes:states=30000 \
+    --opening-random-plies 8 --opening-random-prob 0.5 --seed 2026 --shard-games 200 \
+    --features 2 --belief-states 20000
+```
+
+E5 teacher config: `search:worlds=16,kcworlds=256,states=30000` is 2.8×
+faster than the default (27 vs 76 ms/move: 18 + 9 ms search + belief vs
+58 + 18) and scored 41.2 ± 13.0% against it (40 games, −61 Elo, 95% CI
+[−162, +29]) — a small strength loss for much more data; listing it twice
+next to E4 makes ~2/3 of the decisions E5's.
 
 ### 2. Train
 
@@ -243,6 +269,12 @@ python -m fogchess.nn.train --data runs/data/gg3k --out runs/train/gg3k_6x64 \
 * Losses: soft-target cross-entropy of the teacher's policy over the
   **legal** actions + value cross-entropy (win/draw/loss for the mover) +
   `--belief-weight` × belief cross-entropy on the **not visible** squares.
+* `--value-blend λ`: value target `(1 − λ)·onehot(result) + λ·(v, 0, 1 − v)`
+  with `v` the teacher's value estimate (E4/E5; records without one keep
+  the result). Lower-variance targets from strong teachers; value accuracy
+  is still measured against the result.
+* `--features 1|2`: feature set (default: the data's). `--features 1` on v2
+  data uses the first 32 planes — a v1 network on the same decisions.
 * Logs (stdout and `log.jsonl`): loss components, policy KL to the
   teacher, top-1 agreement with the teacher (the net's best legal move is one
   of the teacher's best), agreement with the move played, value accuracy,
@@ -273,9 +305,11 @@ python -m fogchess.nn.evaluate --checkpoint runs/train/gg3k_6x64/best.pt \
 ```
 
 Colour-balanced games through `play_game` (each side sees only its own
-observations); prints W/D/L, score ± 95 % CI, Elo difference and the score
-by colour. `--baseline` plays the given engines against the same opponents
-for reference. In code:
+observations); prints W/D/L, score ± 95 % CI, Elo difference, the score
+by colour and the NN's time per move. `--baseline` plays the given engines
+against the same opponents for reference. `--jobs N` splits the games over
+N worker processes (one torch / rayon thread each; identical results, since
+every game depends only on its index and `--seed`). In code:
 
 ```python
 from fogchess.nn import NNAgent
@@ -313,7 +347,7 @@ decision record (N per shard):
 
 | key | dtype / shape | content |
 |---|---|---|
-| `planes` | uint8 (N, 32, 8, 8) | `round(255 ·` FeatureEncoder planes`)` of the mover — the only network input |
+| `planes` | uint8 (N, C, 8, 8) | `round(255 ·` FeatureEncoder planes`)` of the mover — the only network input; C = 32 (v1) or 41 (v2) |
 | `legal_offsets` | int64 (N+1,) | CSR row pointers into the next two arrays |
 | `legal_actions` | int16 (M,) | every legal action of the record, sorted |
 | `legal_probs` | float32 (M,) | the teacher's probability of each legal action (sums to 1) |
@@ -329,14 +363,17 @@ Per game (G): `game_index`, `game_white`, `game_black` (spec indices),
 `game_result` (White's view), `game_reason` (1/2 White/Black captured the
 king, 3 fifty-move, 4 repetition, 5 no legal moves, 6 max plies),
 `game_plies`. `meta.json`: format version, `features_version`,
-`num_planes`, `plane_names`, `specs`, `agent_names` (full configs), the
-generation arguments, per-shard counts / sizes / timing and a summary.
+`num_planes`, `plane_names`, `belief_states` (v2 feature-belief cap),
+`feature_id`, `specs`, `agent_names` (full configs), the generation
+arguments, per-shard counts / sizes / timing and a summary.
 
 Size: ~2.3 KB per record in memory (2048 B planes + 64 B label + CSR
 ≈ 6 B per legal action), **~163 B per record on disk** (the planes are
 sparse and compress well). `fogchess.nn.data.load_data(dirs)` loads one or
 more directories into memory (re-numbering games, merging spec lists);
-`collate(data, idx)` builds a batch with dense `policy_target` /
-`legal_mask` (B, 4672), `value_target` (0 win / 1 draw / 2 loss),
-`belief_target` and `belief_mask` (B, 8, 8); `FogDataset` wraps it for a
+`load_data(dirs, features_version=1)` on v2 data keeps the first 32
+planes. `collate(data, idx, value_blend=0)` builds a batch with dense
+`policy_target` / `legal_mask` (B, 4672), `value_target` (0 win / 1 draw /
+2 loss), `value_soft` (B, 3; only with `value_blend > 0`), `belief_target`
+and `belief_mask` (B, 8, 8); `FogDataset` wraps it for a
 `torch.utils.data.DataLoader`.
