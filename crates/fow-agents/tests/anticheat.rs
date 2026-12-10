@@ -72,6 +72,46 @@ fn search_with_node_limit_passes() {
 }
 
 #[test]
+fn issearch_passes() {
+    let s =
+        "issearch:worlds=8,depth=2,gworlds=6,cands=2,maxcands=3,iters=16,kcworlds=256,states=20000";
+    let r = run(s, s, &cfg(60, 13, "greedy:temp=1"));
+    check(&r, 35, 90);
+    // Soft opponent model, fixed-reply solver, subgame value replacing PIMC.
+    let s = "issearch:worlds=6,depth=1,gworlds=5,cands=2,solver=fixed,gmode=replace,soft=0.3,\
+             kcworlds=64,states=5000,temp=0.02";
+    let r = run(s, s, &cfg(30, 17, "guardian:temp=0.5"));
+    check(&r, 15, 30);
+}
+
+#[test]
+fn issearch_is_thread_count_independent() {
+    // Branch A with 1 worker, branch B with 3: bit-identical policies.
+    let a = "issearch:worlds=10,depth=2,gworlds=8,cands=2,maxcands=4,iters=12,kcworlds=64,\
+             states=5000,soft=0.2,threads=1";
+    let b = "issearch:worlds=10,depth=2,gworlds=8,cands=2,maxcands=4,iters=12,kcworlds=64,\
+             states=5000,soft=0.2,threads=3";
+    let r = run(a, b, &cfg(30, 19, "guardian:temp=0.5"));
+    check(&r, 15, 30);
+}
+
+#[test]
+fn issearch_with_node_limit_passes() {
+    let s = "issearch:worlds=24,depth=3,gworlds=8,cands=3,iters=8,kcworlds=64,states=5000,\
+             threads=2,temp=0.02";
+    let c = AntiCheatConfig {
+        limits: Limits {
+            nodes: Some(30_000),
+            depth: Some(2),
+            time_ms: None,
+        },
+        ..cfg(20, 23, "random")
+    };
+    let r = run(s, s, &c);
+    check(&r, 10, 20);
+}
+
+#[test]
 fn bayes_passes() {
     let s = "bayes:worlds=32,states=20000,info=0.01,temp=0.02";
     let r = run(s, s, &cfg(100, 9, "greedy:temp=1"));
