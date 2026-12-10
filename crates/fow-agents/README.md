@@ -413,9 +413,10 @@ fitted** (+0.81 ± 0.10 nats over uniform, per-game CI); survival 98.0% vs
 98.8%. (In these engine games the hand-set prior is *better* than uniform,
 +0.55 nats; the earlier opposite finding came from `belief_eval`'s
 random/simple movers.) Inside `search` (vs the E4 reference, below):
-uniform 53.0%, hand-set 69.8%, fitted 73.2% → `prior=fitted` is the default
-of E4 and E5. The fit is weakest on `search` movers (2.61 vs 2.28 for
-hand+T/ε): refit on stronger-engine games as the population changes.
+uniform 53.0%, hand-set 69.8%, fitted 73.2% → `prior=fitted` became the
+default of E4 and E5. The fit is weakest on `search` movers (2.61 vs 2.28
+for hand+T/ε): refit on stronger-engine games as the population changes.
+That refit is the next section; E5's default is now `prior=adapt`.
 
 ## Opponent model v2 (`examples/prior_lab.rs`): refit, rich features, online mixture
 
@@ -553,35 +554,52 @@ Based on this, `adapt` was chosen for all three engines before any
 confirmation game. It was the best or equal everywhere and has the best
 held-out log score.
 
-**Confirmation (in progress; interim status, 2026-12-10 14:35 UTC).** The
-decision rule was fixed before any confirmation game:
+**Confirmation (fixed rule, fresh seeds).** The decision rule was fixed before any confirmation game:
 - 200 colour-balanced games per match on fresh seeds 7001–7007.
 - The opponents are the old defaults (`prior=fitted`) E4, E5 and E6, plus
   the network at temperature 0.
 - For each opponent o, d_o is the new engine's score minus the old engine's
-  score on the same seeds. In the head-to-head, d_o is the score minus 50%.
-- A default changes only if the mean of the four d_o is significantly above
-  0, and no single d_o is significantly below 0 (95%).
+  score on the same seeds (se_o = √(se_new² + se_old²)). In the
+  head-to-head, d_o is the score minus 50%.
+- A default changes only if the mean D of the four d_o is significantly
+  above 0, and no single d_o is significantly below 0 (95%).
 
-Measured so far, as the tested engine's score ± 95% CI:
+Scores are the tested engine's, ± 95% CI over colour-swapped pairs (network
+matches: `fogchess.nn.evaluate`, CI over games). Elo is computed from that
+score.
 
-| match (seed) | old default | `prior=adapt` | d |
-|---|---|---|---|
-| E5 vs E4 (7001) | 78.5 ± 5.8% | 87.0 ± 4.3% (+330 Elo) | +8.5 ± 7.2 |
-| E5 vs E6 (7003) | 46.2 ± 6.9% | 60.0 ± 6.0% (+70 Elo) | +13.7 ± 9.1 |
-| E5 vs network (7004) | 38.5 ± 6.5% | running | |
-| E5 `adapt` vs E5 (7006) | | not started | |
-| E6 vs E4 (7002), reference | 77.2 ± 5.4% | | |
-| E4 vs network (7004), reference | 24.0 ± 5.4% | | |
+| engine | opponent (seed) | old default (`fitted`), score (Elo) | `prior=adapt`, score (Elo) | d_o (points) |
+|---|---|---|---|---|
+| E5 | E4 (7001) | 78.5 ± 5.8% (+225) | 87.0 ± 4.3% (+330) | +8.5 ± 7.2 |
+| E5 | E6 (7003) | 46.2 ± 6.9% (−26) | 60.0 ± 6.0% (+70) | +13.7 ± 9.1 |
+| E5 | network (7004) | 38.5 ± 6.5% (−81) | 58.5 ± 5.8% (+60) | +20.0 ± 8.7 |
+| E5 | head-to-head vs old E5 (7006) | 50% | 64.0 ± 5.9% (+100) | +14.0 ± 5.9 |
+| **E5** | **pooled D** | | | **+14.1 ± 3.9** → **default changed to `adapt`** |
+| E4 | E5 (7001) | 21.5 ± 5.8% (−225) | 44.8 ± 5.6% (−37) | +23.3 ± 8.1 |
+| E4 | E6 (7002) | 22.8 ± 5.4% | pending | |
+| E4 | network (7004) | 24.0 ± 5.4% | pending | |
+| E4 | head-to-head vs old E4 (7005) | 50% | pending | |
+| E6 | E4 (7002) | 77.2 ± 5.4% | pending | |
+| E6 | E5 (7003) | 53.8 ± 6.9% | pending | |
+| E6 | network (7004) | 32.5 ± 6.4% | pending | |
+| E6 | head-to-head vs old E6 (7007) | 50% | pending | |
 
-Still running or left:
-- Running: E5 `adapt` vs the network, and the E6-vs-network reference.
-- Not started:
-  - the E5 head-to-head;
-  - all E4 and E6 `prior=adapt` matches;
-  - the anticheat runs for `prior=adapt`;
-  - the decision.
-- Every default is still `prior=fitted`.
+**E5 passes:** every one of its four comparisons is significantly better
+on its own. Its default is now `prior=adapt`.
+
+Interim status, 2026-12-10 15:30 UTC:
+- the E4 and E6 matches are still running;
+- E4 and E6 keep `prior=fitted` until they pass.
+
+Anticheat (`fow-arena anticheat <spec> --pairs 100 --seed 777`), all PASS:
+- `search:prior=adapt`: 84 of 100 pairs diverged, 1 215 decisions compared
+  (363 with differing true positions), 0 mismatches, 0 impure.
+- `bayes:prior=adapt`: 79 diverged, 998 compared (202), 0 mismatches,
+  0 impure.
+- `issearch:prior=adapt`: 78 diverged, 1 094 compared (287), 0 mismatches,
+  0 impure.
+- Plus `tests/anticheat.rs`: refit / rich / adapt on E5, adapt on E4 and
+  E6, and adapt with 1 vs 3 threads.
 
 ## Measured strength
 

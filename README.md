@@ -36,6 +36,7 @@ prior work (the Obscuro paper and the obscuro-chess JS engine).
 | NN v2 (belief input planes) vs NN v1 (same data, no belief planes) | 71.0 ± 6.0% (+156 Elo) |
 | NN `ppo-e5e4-v2-6x64` (PPO from the v2 net, league of engines + own snapshots) vs guardian / E4 bayes / E5 search | 95% / 70.3 ± 6.0% / 61.0 ± 6.6% |
 | NN `ppo-e5e4-v2-6x64` vs its imitation init | 57.5 ± 6.4% (+53 Elo) |
+| E5 search with the new opponent model (`prior=adapt`, now the default) vs the old E5 / E4 / E6 / NN `ppo-e5e4-v2-6x64` | 64.0 ± 5.9% (+100 Elo) / 87.0 ± 4.3% / 60.0 ± 6.0% / 58.5 ± 5.8% (old E5 on the same seeds: — / 78.5 / 46.2 / 38.5%) |
 
 E5 leaves its king capturable on ~0–0.5% of moves (guardian ~4%). The
 re-tuned belief keeps the true position in P on 72% of E5's decisions against
@@ -52,6 +53,16 @@ A softer subgame opponent (`solver=cfr,soft=0.3`) beat E5 by +57 Elo but lost
 The referee-side diagnosis also shows that the belief under-predicts king
 losses 2–3×. Choosing a riskier move than necessary explains only ~1/6 of
 them, so the opponent model is the next lever.
+
+The opponent model was the lever. It was refit on engine, network and
+human games, with richer features. It is now a mixture whose weights
+the belief updates from our own observations (`prior=adapt`, see
+[the fow-agents README](crates/fow-agents/README.md#opponent-model-v2-examplesprior_labrs-refit-rich-features-online-mixture)).
+- The true position stays in P on 99% of decisions instead of 82%.
+- In E5 self-play, E5 leaves its king capturable about half as often
+  (12 vs 22 events in 40 diagnosis games).
+- E5 with it is significantly stronger against each of the old E4, E5, E6
+  and the PPO network.
 
 See [crates/fow-agents/README.md](crates/fow-agents/README.md) for every
 sweep (depth, worlds, prior, belief size, E6 variants) and the loss
