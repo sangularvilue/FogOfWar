@@ -26,11 +26,19 @@ prior work (the Obscuro paper and the obscuro-chess JS engine).
 | E5 search vs guardian / greedy / random | 100% |
 | E5 search vs E4 bayes | 73.2 ± 5.5% (+175 Elo) |
 | oracle-search (CHEATS: sees the true board) vs E5 search | 99.5% |
+| E5 search, re-tuned belief, vs E4 bayes | 80.0 ± 4.0% (+241 Elo) |
+| NN `e5e4-imitation-v2-6x64` vs guardian / E4 bayes / E5 search | 91% / 41% / 12% |
+| NN v2 (belief input planes) vs NN v1 (same data, no belief planes) | 71.0 ± 6.0% (+156 Elo) |
 
-E5 leaves its king capturable on ~0–0.5% of moves (guardian ~4%). Its main
-remaining loss channel is belief quality (the true position drops out of a
-capped belief); see [crates/fow-agents/README.md](crates/fow-agents/README.md)
-for every sweep (depth, worlds, prior, belief size) and the loss diagnosis.
+E5 leaves its king capturable on ~0–0.5% of moves (guardian ~4%). The
+re-tuned belief keeps the true position in P on 72% of E5's decisions against
+E4 (was 60%) and 81% in E5 self-play (was 77%), but that gain is not
+significant in strength (head-to-head with the old settings: 48.0 ± 5.6%). Most
+remaining king losses are given P, not belief failures, so search over the
+information set is the next lever. See
+[crates/fow-agents/README.md](crates/fow-agents/README.md) for every sweep
+(depth, worlds, prior, belief size) and the loss diagnosis, and
+[python/README.md](python/README.md) for the network experiments.
 
 ## Layout
 
