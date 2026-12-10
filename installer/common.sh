@@ -210,29 +210,187 @@ ensure_rust() {
 
 # --------------------------------------------------------------- fogchess ----
 
-# build_and_install REPO VENV: builds the fogchess wheel (Rust engine +
-# Python package) with maturin and installs it into VENV.
-build_and_install() {
-    local repo=$1 venv=$2 out wheel
+# An update must never leave a broken installation behind, so the order is:
+#   ensure_build_deps  maturin + NumPy, only installed when missing;
+#   build_wheel        build the new wheel into a temp dir (nothing replaced);
+#   test_wheel         import the new wheel from an unpacked copy, before it is
+#                      installed (catches a build that does not load);
+#   install_wheel      only then replace the installed package; if the
+#                      installed copy then fails its check, go back to the
+#                      previous wheel (kept in <prefix>/wheels).
+
+# ensure_build_deps VENV: maturin (build tool) and NumPy (the package's only
+# runtime dependency, needed by test_wheel). pip leaves them alone when a
+# suitable version is installed.
+ensure_build_deps() {
+    pip_install "$1" --quiet "maturin>=1.9.4,<2" "numpy>=1.21"
+}
+
+# build_wheel REPO VENV: builds the fogchess wheel (Rust engine + Python
+# package) with maturin into a new temp dir. Sets WHEEL (its path) and
+# WHEEL_DIR (remove it when done).
+build_wheel() {
+    local repo=$1 venv=$2 w
     say "Building the engine (cargo, release mode; the first build takes a few minutes)"
     if [[ $FOG_DRY_RUN == 1 ]]; then
-        out='<temp dir>'
-        run_in "$repo" "$venv/bin/maturin" build --release --out "$out" --interpreter "$venv/bin/python"
-        pip_install "$venv" --force-reinstall --no-deps "$out/fogchess-<version>.whl"
+        WHEEL_DIR='<temp dir>' WHEEL='<temp dir>/fogchess-<version>.whl'
+        run_in "$repo" "$venv/bin/maturin" build --release --out "$WHEEL_DIR" --interpreter "$venv/bin/python"
         return 0
     fi
-    out=$(mktemp -d "${TMPDIR:-/tmp}/fogchess-wheel.XXXXXX")
-    if ! run_in "$repo" "$venv/bin/maturin" build --release --out "$out" --interpreter "$venv/bin/python"; then
-        rm -rf "$out"
-        die "The build failed (see above). An outdated Rust can cause this: run 'rustup update' and try again."
+    WHEEL_DIR=$(mktemp -d "${TMPDIR:-/tmp}/fogchess-wheel.XXXXXX")
+    if ! run_in "$repo" "$venv/bin/maturin" build --release --out "$WHEEL_DIR" --interpreter "$venv/bin/python"; then
+        rm -rf "$WHEEL_DIR"
+        die "The build failed (see above); nothing was changed. An outdated Rust can cause this: run 'rustup update' and try again."
     fi
-    wheel=''
-    for wheel in "$out"/fogchess-*.whl; do :; done
-    [[ -f $wheel ]] || die "maturin did not produce a wheel in $out"
+    WHEEL=''
+    for w in "$WHEEL_DIR"/fogchess-*.whl; do
+        if [[ -f $w ]]; then WHEEL=$w; fi
+    done
+    [[ -n $WHEEL ]] || { rm -rf "$WHEEL_DIR"; die "maturin did not produce a wheel"; }
+    ok "built $(basename "$WHEEL")"
+}
+
+# smoke_check VENV [DIR]: imports the package (from DIR first, if given) in
+# the venv's Python from a neutral directory and lists the opponents the GUI
+# will offer. Returns non-zero if that fails.
+smoke_check() {
+    local venv=$1 dir=${2:-}
+    (cd / && PYTHONPATH=$dir "$venv/bin/python" - "$dir" <<'PY')
+import os, sys
+import fogchess
+if sys.argv[1]:  # testing an unpacked wheel: make sure that is what got imported
+    assert os.path.realpath(fogchess.__file__).startswith(os.path.realpath(sys.argv[1])), fogchess.__file__
+import fogchess.play.server, fogchess.play.updater  # the GUI and its updater import
+from fogchess.play.opponents import torch_available
+names = fogchess.engine_names()
+print("    engines:", ", ".join(names))
+if torch_available():
+    import torch
+    mps = getattr(torch.backends, "mps", None)
+    dev = "mps" if mps is not None and mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
+    print("    PyTorch %s (networks run on %s)" % (torch.__version__, dev))
+else:
+    print("    PyTorch not installed: neural-network opponents are hidden")
+PY
+}
+
+# test_wheel VENV WHEEL: checks the new wheel before it is installed.
+test_wheel() {
+    local venv=$1 wheel=$2 dir
+    say "Testing the new build before installing it"
+    [[ $FOG_DRY_RUN == 1 ]] && { info "[dry-run] import $wheel from an unpacked copy"; return 0; }
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/fogchess-test.XXXXXX")
+    if ! "$venv/bin/python" -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$wheel" "$dir"; then
+        rm -rf "$dir"
+        die "Could not unpack $wheel; nothing was changed."
+    fi
+    if ! smoke_check "$venv" "$dir"; then
+        rm -rf "$dir"
+        die "The new build does not work (see above); the installed version was not changed."
+    fi
+    rm -rf "$dir"
+}
+
+# install_wheel VENV WHEEL KEEP_DIR: installs the wheel, checks the installed
+# copy and keeps the wheel in KEEP_DIR (for the next update to go back to);
+# on failure reinstalls the wheel kept from the previous install, if any.
+install_wheel() {
+    local venv=$1 wheel=$2 keep=$3 prev='' w
+    for w in "$keep"/fogchess-*.whl; do
+        if [[ -f $w ]]; then prev=$w; fi
+    done
     say "Installing $(basename "$wheel")"
     # --force-reinstall: the version number does not change between rebuilds.
-    pip_install "$venv" --quiet --force-reinstall --no-deps "$wheel" || die "pip could not install $wheel"
-    rm -rf "$out"
+    if ! pip_install "$venv" --quiet --force-reinstall --no-deps "$wheel"; then
+        restore_wheel "$venv" "$prev"
+        die "pip could not install $wheel"
+    fi
+    [[ $FOG_DRY_RUN == 1 ]] && return 0
+    say "Checking the installation"
+    if ! smoke_check "$venv"; then
+        restore_wheel "$venv" "$prev"
+        die "The installed package does not work (see above)."
+    fi
+    mkdir -p "$keep"
+    for w in "$keep"/fogchess-*.whl; do
+        if [[ -f $w ]]; then rm -f "$w"; fi
+    done
+    cp -p "$wheel" "$keep/" || warn "could not keep a copy of $(basename "$wheel") in $keep"
+}
+
+# restore_wheel VENV WHEEL: goes back to the previously installed wheel.
+restore_wheel() {
+    [[ -n $2 && $FOG_DRY_RUN != 1 ]] || return 0
+    warn "Going back to the previous version ($(basename "$2"))."
+    pip_install "$1" --quiet --force-reinstall --no-deps "$2" || warn "That failed too; run the installer again."
+}
+
+# take_update_lock PREFIX [PYTHON]: holds PREFIX/update.lock until the
+# installer exits, so it never runs at the same time as the app's updater or
+# another installer. (The app's updater holds the lock itself while its
+# installer runs, and says so with FOGCHESS_UPDATE_LOCKED=1.) The lock is an
+# flock on this shell's fd 9; Python takes it because macOS has no flock(1),
+# and it stays held after Python exits because it belongs to the open file.
+take_update_lock() {
+    local prefix=$1 py=${2:-} rc=0
+    [[ $FOG_DRY_RUN == 1 || ${FOGCHESS_UPDATE_LOCKED:-0} == 1 ]] && return 0
+    [[ -n $py ]] || py=$(command -v python3 || true)
+    if [[ -z $py ]]; then
+        warn "No python3 to take $prefix/update.lock with; going on without it."
+        return 0
+    fi
+    mkdir -p "$prefix" || die "Cannot create $prefix."
+    exec 9>>"$prefix/update.lock" || die "Cannot open $prefix/update.lock."
+    "$py" -c '
+import fcntl, sys
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(3)
+' || rc=$?
+    case $rc in
+        0) ;;
+        3) die "Fog of War Chess is installing an update right now (see update.log in its logs folder). Run this again when it is done." ;;
+        *) warn "Could not lock $prefix/update.lock; going on without it." ;;
+    esac
+}
+
+# write_install_record PREFIX VENV REPO PLATFORM ARG...: <prefix>/install.json
+# for the app's updater: the checkout, the installer options to reuse (ARG...)
+# and the commit that was built.
+write_install_record() {
+    local prefix=$1 venv=$2 repo=$3 platform=$4 commit='' dirty=false
+    shift 4
+    if command -v git >/dev/null 2>&1 && commit=$(git -C "$repo" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null); then
+        [[ -z $(GIT_OPTIONAL_LOCKS=0 git -C "$repo" status --porcelain 2>/dev/null) ]] || dirty=true
+    else
+        commit=''
+    fi
+    if [[ $FOG_DRY_RUN == 1 ]]; then
+        printf '    %s[dry-run]%s write %s\n' "$C_DIM" "$C_OFF" "$prefix/install.json"
+        return 0
+    fi
+    "$venv/bin/python" - "$prefix/install.json" "$repo" "$platform" "$commit" "$dirty" "$(installed_version "$venv")" "$@" <<'PY' \
+        || warn "Could not write $prefix/install.json; the app cannot update itself."
+import json, os, sys, time
+path, repo, platform, commit, dirty, version = sys.argv[1:7]
+record = {
+    "schema": 1,
+    "platform": platform,
+    "repo": repo,
+    "args": sys.argv[7:],
+    "commit": commit or None,
+    "dirty": dirty == "true",
+    "version": version,
+    "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+}
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(record, f, indent=1)
+    f.write("\n")
+os.replace(tmp, path)
+PY
+    ok "$prefix/install.json (for the app's updater)"
 }
 
 # copy_models REPO MODELS_DIR: copies every trained network of the checkout
@@ -266,27 +424,6 @@ copy_models() {
     fi
 }
 
-# smoke_test VENV: imports the installed package from a neutral directory
-# and lists the opponents the GUI will offer.
-smoke_test() {
-    local venv=$1
-    [[ $FOG_DRY_RUN == 1 ]] && return 0
-    say "Checking the installation"
-    (cd / && "$venv/bin/python" - <<'PY') || die "The installed package does not work (see above)."
-import fogchess
-from fogchess.play.opponents import torch_available
-names = fogchess.engine_names()
-print("    engines:", ", ".join(names))
-if torch_available():
-    import torch
-    mps = getattr(torch.backends, "mps", None)
-    dev = "mps" if mps is not None and mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
-    print("    PyTorch %s (networks run on %s)" % (torch.__version__, dev))
-else:
-    print("    PyTorch not installed: neural-network opponents are hidden")
-PY
-}
-
 # installed_version VENV: the installed fogchess version (or "0.0.0").
 installed_version() {
     local v=''
@@ -296,7 +433,8 @@ installed_version() {
     echo "${v:-0.0.0}"
 }
 
-# git_update REPO: offers to fast-forward the checkout (install.sh --update).
+# git_update REPO: offers to fast-forward the checkout (install.sh --update,
+# unless --no-pull: the app's updater has then already done that).
 git_update() {
     local repo=$1
     if ! command -v git >/dev/null 2>&1 || ! git -C "$repo" rev-parse --is-inside-work-tree >/dev/null 2>&1; then

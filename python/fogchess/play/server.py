@@ -15,7 +15,11 @@ POST     /api/move             ``{"session", "uci"}`` → state; 400 if illegal 
 POST     /api/resign           ``{"session"}`` → state
 GET      /api/replay           ``?session=`` true board + your view per ply; 409 until the game is over
 GET      /api/belief           ``?session=`` optional assist: P(enemy piece) per fogged square
-GET/POST /api/prefs            UI preferences (theme, last opponent, ...)
+GET/POST /api/prefs            UI preferences (theme, last opponent, ``auto_update``, ...)
+GET      /api/update           ``?since=`` long poll: update status (see :mod:`fogchess.play.updater`)
+POST     /api/update/check     checks for an update in the background → status
+POST     /api/update/install   installs the available update in the background → status
+POST     /api/update/restart   restarts the app (exit code 75: the app or its launcher starts it again)
 POST     /api/quit             stops the app
 =======  ====================  ==================================================
 
@@ -30,6 +34,7 @@ import logging
 import random
 import secrets
 import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -41,13 +46,19 @@ import fogchess as fc
 from . import paths
 from .opponents import Catalog, OpponentError
 from .session import GameSession, MoveError, SessionError
+from .updater import HANDOFF_NAME, RESTART_EXIT_CODE, UpdateManager, save_restart_handoff, valid_channel
 
 log = logging.getLogger("fogchess.play")
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 LONG_POLL_SECONDS = 20.0
 MAX_BODY = 64 * 1024
-PREF_KEYS = {"theme", "opponent", "color", "engine_params", "nodes", "depth", "time_ms", "temperature", "belief"}
+PREF_KEYS = {
+    "theme", "opponent", "color", "engine_params", "nodes", "depth", "time_ms", "temperature", "belief",
+    "auto_update", "update_channel",
+}
+#: A page that made an API request this recently counts as open (restart hand-off).
+PAGE_SEEN_SECONDS = 30.0
 
 _CSP = (
     "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
@@ -74,6 +85,10 @@ class PlayServer:
     * ``min_think``: minimum seconds an opponent move takes (so its reply
       does not appear instantly); 0 in tests.
     * ``on_quit``: called (once) by ``POST /api/quit`` and :meth:`stop`.
+    * ``updates``: the :class:`~fogchess.play.updater.UpdateManager` (None:
+      updates are not set up, e.g. when not run from an installed copy).
+    * ``exit_code``: what the app should exit with once stopped (0, or
+      :data:`~fogchess.play.updater.RESTART_EXIT_CODE` after :meth:`restart`).
     """
 
     def __init__(
@@ -86,6 +101,7 @@ class PlayServer:
         token: Optional[str] = None,
         on_quit: Optional[Callable[[], None]] = None,
         prefs_file: Optional[Path] = None,
+        updates: Optional[UpdateManager] = None,
     ):
         self.catalog = catalog or Catalog()
         self.min_think = min_think
@@ -94,6 +110,13 @@ class PlayServer:
         self.on_quit = on_quit
         self.prefs_file = Path(prefs_file) if prefs_file else paths.prefs_path()
         self.session: Optional[GameSession] = None
+        self.updates = updates
+        self.exit_code = 0
+        self.ui_mode = "none"  # "window" / "browser" (set by app.main): for the restart hand-off
+        self.boot = secrets.token_hex(6)  # changes when the app restarts; the page then reloads
+        self._page_seen = 0.0
+        # Read once: an update replaces the file on disk while this (old) server runs.
+        self._index = (STATIC_DIR / "index.html").read_bytes()
         self._lock = threading.Lock()
         self.quit_event = threading.Event()
         self._httpd = _HTTPServer(("127.0.0.1", port), _Handler)
@@ -126,6 +149,8 @@ class PlayServer:
         if self.quit_event.is_set():
             return
         self.quit_event.set()
+        if self.updates is not None:
+            self.updates.close()
         with self._lock:
             if self.session is not None:
                 self.session.close()
@@ -135,6 +160,24 @@ class PlayServer:
                 self.on_quit()
             except Exception:  # pragma: no cover - window already gone
                 log.exception("on_quit failed")
+
+    def restart(self) -> None:
+        """Stops the app so that it starts again (the new version, after an
+        update): :attr:`exit_code` becomes 75, which the Linux launcher's loop
+        restarts (otherwise the app executes itself again). The restarted app reuses this port and token, so an open
+        browser tab reconnects (the page reloads when ``boot`` changes)."""
+        if self.quit_event.is_set():
+            return
+        self.exit_code = RESTART_EXIT_CODE
+        browser_page = self.ui_mode == "browser" and time.monotonic() - self._page_seen < PAGE_SEEN_SECONDS
+        save_restart_handoff(self.prefs_file.with_name(HANDOFF_NAME), self.port, self.token, browser_page)
+        log.info("restarting (exit code %d)", RESTART_EXIT_CODE)
+        self.stop()
+
+    def game_active(self) -> bool:
+        """True while a game is in progress (started and not over)."""
+        s = self.session
+        return s is not None and not s.closed and not s.is_over
 
     def close(self) -> None:
         """Stops and releases the socket (tests)."""
@@ -251,6 +294,10 @@ class PlayServer:
             return {}
 
     def save_prefs(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        if "auto_update" in body and not isinstance(body["auto_update"], bool):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "auto_update must be true or false")
+        if "update_channel" in body and not (body["update_channel"] is None or valid_channel(body["update_channel"])):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "update_channel must be a branch name")
         prefs = self.load_prefs()
         prefs.update({k: v for k, v in body.items() if k in PREF_KEYS})
         try:
@@ -260,7 +307,56 @@ class PlayServer:
             tmp.replace(self.prefs_file)
         except OSError as e:
             log.warning("could not save preferences: %s", e)
+        if self.updates is not None and ("auto_update" in body or "update_channel" in body):
+            self.updates.bump()
         return prefs
+
+    # -- updates -----------------------------------------------------------------
+
+    def update_status(self, since: Optional[int] = None) -> Dict[str, Any]:
+        u = self.updates
+        if u is None:
+            return {"available": False, "state": "unavailable", "message": "Updates are not set up", "boot": self.boot, "version": 1}
+        if since is not None:
+            u.wait_for_change(since, LONG_POLL_SECONDS)
+        st = u.status()
+        st["boot"] = self.boot
+        return st
+
+    def _updates(self) -> UpdateManager:
+        if self.updates is None:
+            raise ApiError(HTTPStatus.CONFLICT, "updates are not set up (this copy was not installed with the installer)")
+        return self.updates
+
+    def update_check(self) -> Dict[str, Any]:
+        u = self._updates()
+        if not u.check_now() and u.busy:
+            raise ApiError(HTTPStatus.CONFLICT, "an update check or install is already running")
+        return self.update_status()
+
+    def update_install(self) -> Dict[str, Any]:
+        u = self._updates()
+        if not u.install_now() and u.busy:
+            raise ApiError(HTTPStatus.CONFLICT, "an update check or install is already running")
+        return self.update_status()
+
+    def update_restart(self) -> Dict[str, Any]:
+        if self.updates is not None and self.updates.busy:
+            raise ApiError(HTTPStatus.CONFLICT, "an update is being checked or installed; restart when it is done")
+        if self.updates is not None:
+            self.updates.restart_now()  # status "restarting", then self.restart()
+        else:
+            threading.Timer(0.3, self.restart).start()
+        return {"ok": True}
+
+
+def _opt_int(v: Optional[str], what: str) -> Optional[int]:
+    if v in (None, ""):
+        return None
+    try:
+        return int(v)  # type: ignore[arg-type]
+    except ValueError:
+        raise ApiError(HTTPStatus.BAD_REQUEST, f"bad {what}") from None
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -330,6 +426,12 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._host_ok():
             self._send(HTTPStatus.FORBIDDEN, b"forbidden", "text/plain")
             return
+        if self.app.quit_event.is_set():
+            # Stopped (quit, or restarting into an update): kept-alive
+            # connections must not keep talking to this instance.
+            self.close_connection = True
+            self._send(HTTPStatus.SERVICE_UNAVAILABLE, b"stopped", "text/plain", {"Connection": "close"})
+            return
         path, q = self._split()
         try:
             if not path.startswith("/api/"):
@@ -337,6 +439,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             if self.headers.get("X-Fogchess-Token") != self.app.token:
                 raise ApiError(HTTPStatus.FORBIDDEN, "missing or wrong token")
+            self.app._page_seen = time.monotonic()
             self._json(HTTPStatus.OK, self._api(method, path, q))
         except ApiError as e:
             self._json(e.status, {"error": str(e)})
@@ -352,18 +455,15 @@ class _Handler(BaseHTTPRequestHandler):
             if path == "/api/catalog":
                 return app.catalog_json()
             if path == "/api/state":
-                since = q.get("since")
-                try:
-                    since_v = int(since) if since not in (None, "") else None
-                except ValueError:
-                    raise ApiError(HTTPStatus.BAD_REQUEST, "bad since") from None
-                return app.state(q.get("session"), since_v)
+                return app.state(q.get("session"), _opt_int(q.get("since"), "since"))
             if path == "/api/replay":
                 return app.replay(q.get("session"))
             if path == "/api/belief":
                 return app.belief(q.get("session"))
             if path == "/api/prefs":
                 return app.load_prefs()
+            if path == "/api/update":
+                return app.update_status(_opt_int(q.get("since"), "since"))
         elif method == "POST":
             body = self._body()
             if path == "/api/new":
@@ -374,6 +474,12 @@ class _Handler(BaseHTTPRequestHandler):
                 return app.resign(body)
             if path == "/api/prefs":
                 return app.save_prefs(body)
+            if path == "/api/update/check":
+                return app.update_check()
+            if path == "/api/update/install":
+                return app.update_install()
+            if path == "/api/update/restart":
+                return app.update_restart()
             if path == "/api/quit":
                 threading.Timer(0.2, app.stop).start()
                 return {"ok": True}
@@ -381,7 +487,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _static(self, path: str) -> None:
         if path in ("/", "/index.html"):
-            body = (STATIC_DIR / "index.html").read_bytes()
+            body = self.app._index
             self._send(HTTPStatus.OK, body, "text/html; charset=utf-8", {"Content-Security-Policy": _CSP})
         elif path == "/favicon.ico":
             self._send(HTTPStatus.NO_CONTENT, b"", "text/plain")

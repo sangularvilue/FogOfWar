@@ -7,9 +7,14 @@
 # 1. checks for a C toolchain, Rust (offers rustup) and Python >= 3.9;
 # 2. creates a venv in ~/.local/share/fogofwarchess/venv with maturin, NumPy
 #    and PyTorch (CPU build unless an NVIDIA GPU is present; skip: --no-nn);
-# 3. builds the engine with maturin and installs the wheel;
+# 3. builds the engine with maturin and tests the wheel, then installs it
+#    (nothing in the venv is replaced before the new build works);
 # 4. copies models/*/best.pt and runs/train/*/best.pt to ~/.local/share/fogofwarchess/models;
-# 5. writes ~/.local/bin/fogchess-play and a desktop menu entry.
+# 5. writes ~/.local/bin/fogchess-play (it restarts the app after an update)
+#    and a desktop menu entry;
+# 6. records the checkout, these options and the commit in <prefix>/install.json,
+#    for the app's updater (python/fogchess/play/updater.py), which runs
+#    `install.sh --update --no-pull --yes <those options>`.
 # The GUI opens in your web browser (--webview tries a native window, which
 # also needs GTK or Qt Python bindings). Safe to run again.
 
@@ -27,8 +32,10 @@ DESKTOP=1
 WITH_NN=1
 WEBVIEW=0
 UPDATE=0
+NO_PULL=0
 FRESH=''
 PYTHON_ARG=''
+RESTART_CODE=75   # the app exits with this to be started again (fogchess.play.updater)
 
 usage() {
     cat <<EOF
@@ -42,6 +49,7 @@ Usage: installer/linux/install.sh [options]
   --no-desktop     do not add a desktop menu entry
   --python PATH    use this Python (3.9 or newer)
   --update         git pull --ff-only first, then rebuild
+  --no-pull        with --update: do not pull (used by the app's updater)
   --fresh          recreate the virtual environment
   --dry-run        print what would be done without changing anything
 EOF
@@ -61,6 +69,7 @@ parse_args() {
             --python) [[ $# -ge 2 ]] || die "--python needs a path"; PYTHON_ARG=$2; shift ;;
             --python=*) PYTHON_ARG=${1#*=} ;;
             --update) UPDATE=1 ;;
+            --no-pull) NO_PULL=1 ;;
             --fresh) FRESH=fresh ;;
             --dry-run) FOG_DRY_RUN=1 ;;
             -h | --help) usage; exit 0 ;;
@@ -73,6 +82,11 @@ parse_args() {
     check_prefix "$PREFIX"
     VENV="$PREFIX/venv"
     MODELS="$PREFIX/models"
+    # What the app's updater passes to this script again (see install.json).
+    RECORD_ARGS=(--prefix "$PREFIX" --bin-dir "$BIN_DIR")
+    [[ $WITH_NN == 1 ]] || RECORD_ARGS+=(--no-nn)
+    [[ $WEBVIEW == 0 ]] || RECORD_ARGS+=(--webview)
+    [[ $DESKTOP == 1 ]] || RECORD_ARGS+=(--no-desktop)
 }
 
 check_system() {
@@ -90,12 +104,13 @@ pick_python() {
         die "No usable Python 3.9+ found (Debian/Ubuntu: sudo apt install python3 python3-venv)."
     fi
     ok "Python $PYTHON_VERSION: $PYTHON"
+    [[ -z $PYTHON_ARG ]] || RECORD_ARGS+=(--python "$PYTHON")
 }
 
+# The rest of the packages; maturin and NumPy come first (ensure_build_deps).
 install_deps() {
     say "Python packages"
-    pip_install "$VENV" --quiet --upgrade pip
-    pip_install "$VENV" --quiet "maturin>=1.9.4,<2" "numpy>=1.21"
+    pip_install "$VENV" --quiet --upgrade pip || warn "Could not upgrade pip (offline?); going on with the one there is."
     if [[ $WEBVIEW == 1 ]] && ! venv_has "$VENV" webview; then
         pip_install "$VENV" --quiet "pywebview>=5" || warn "pywebview could not be installed; the browser will be used."
     fi
@@ -115,13 +130,61 @@ install_deps() {
 write_launchers() {
     local cmd="$BIN_DIR/fogchess-play"
     say "Launchers"
-    write_file "$cmd" 755 <<EOF
+    # Like the macOS launcher: runs the app in a loop that starts it again
+    # when it exits with $RESTART_CODE, and is one { ...; exit; } block, so an
+    # update may replace the file while it runs.
+    {
+        cat <<'EOF'
 #!/usr/bin/env bash
 # Written by installer/linux/install.sh; re-run it to regenerate.
-export FOGCHESS_DATA_DIR=$(printf '%q' "$PREFIX")
-export FOGCHESS_REPO=$(printf '%q' "$REPO")
-exec $(printf '%q' "$VENV/bin/python") -m fogchess.play --models $(printf '%q' "$MODELS") "\$@"
+# Runs the app and starts it again when it exits with code 75 (it installed
+# an update). All of it is one { ...; exit; } block: bash reads the whole
+# block before running it, so an update may replace this file meanwhile.
+{
 EOF
+        printf 'export FOGCHESS_DATA_DIR=%q\n' "$PREFIX"
+        printf 'export FOGCHESS_REPO=%q\n' "$REPO"
+        printf 'PY=%q\n' "$VENV/bin/python"
+        printf 'MODELS=%q\n' "$MODELS"
+        printf 'RESTART_CODE=%q\n' "$RESTART_CODE"
+        cat <<'EOF'
+export FOGCHESS_LAUNCHER=1   # the app may exit with $RESTART_CODE to be restarted
+
+# Ctrl-C or a kill of this launcher is passed on to the app.
+child=''
+# shellcheck disable=SC2329  # called by the traps
+stop() {
+    if [ -n "$child" ]; then
+        kill -TERM "$child" 2>/dev/null
+        wait "$child" 2>/dev/null
+    fi
+    exit "$1"
+}
+trap 'stop 129' HUP
+trap 'stop 130' INT
+trap 'stop 143' TERM
+
+quick=0
+while :; do
+    started=$SECONDS
+    "$PY" -m fogchess.play --models "$MODELS" ${1+"$@"} &
+    child=$!
+    wait "$child"
+    rc=$?
+    child=''
+    [ "$rc" -eq "$RESTART_CODE" ] || exit "$rc"
+    # Asked to restart within seconds of starting, three times in a row: give up.
+    if [ $((SECONDS - started)) -lt 10 ]; then quick=$((quick + 1)); else quick=0; fi
+    if [ "$quick" -ge 3 ]; then
+        echo "fogchess-play: the app keeps asking to be restarted; giving up" >&2
+        exit 1
+    fi
+    echo "fogchess-play: restarting (an update was installed)" >&2
+done
+exit
+}
+EOF
+    } | write_file "$cmd" 755
     ok "$cmd"
     case ":$PATH:" in
         *":$BIN_DIR:"*) ;;
@@ -155,16 +218,23 @@ main() {
     [[ $FOG_DRY_RUN == 1 ]] && info "(dry run: nothing will be changed)"
     [[ -f $REPO/crates/fow-py/Cargo.toml ]] || die "$REPO does not look like the fogchess checkout."
     check_system
-    [[ $UPDATE == 1 ]] && git_update "$REPO"
+    take_update_lock "$PREFIX" "${PYTHON_ARG:-}"   # not while the app updates itself
+    if [[ $UPDATE == 1 && $NO_PULL == 0 ]]; then git_update "$REPO"; fi
     ensure_rust
     pick_python
     ensure_venv "$PYTHON" "$VENV" "$FRESH"
+    say "Build tools"
+    ensure_build_deps "$VENV"
+    build_wheel "$REPO" "$VENV"   # nothing installed is replaced before this works
+    test_wheel "$VENV" "$WHEEL"
     install_deps
-    build_and_install "$REPO" "$VENV"
+    install_wheel "$VENV" "$WHEEL" "$PREFIX/wheels"
+    [[ $FOG_DRY_RUN == 1 ]] || rm -rf "$WHEEL_DIR"
     copy_models "$REPO" "$MODELS"
-    smoke_test "$VENV"
     write_launchers
+    write_install_record "$PREFIX" "$VENV" "$REPO" linux "${RECORD_ARGS[@]}"
     say "Done. Start it with:  $BIN_DIR/fogchess-play   (or from your desktop's menu)"
+    info "It installs new versions of the stable branch by itself (or: fogchess-play --update)."
     info "Remove it with installer/linux/uninstall.sh"
 }
 
