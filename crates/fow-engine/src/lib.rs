@@ -54,7 +54,8 @@ pub use engines::{
 };
 pub use memory::ObsMemory;
 pub use registry::{
-    agent_names, agent_specs_help, make_agent, make_oracle, make_player, EngineEntry, ENGINES,
+    agent_names, agent_names_in, agent_specs_help, agent_specs_help_in, find_in, make_agent,
+    make_agent_in, make_oracle, make_oracle_in, make_player, make_player_in, EngineEntry, ENGINES,
 };
 pub use spec::{EngineConfig, Spec};
 

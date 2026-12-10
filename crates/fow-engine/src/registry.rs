@@ -117,10 +117,6 @@ pub static ENGINES: &[EngineEntry] = &[
     ),
 ];
 
-fn find(spec: &str) -> Result<(Spec, &'static EngineEntry), String> {
-    find_in(ENGINES, spec)
-}
-
 /// Looks `spec`'s engine up in `entries` (any registry, e.g. a wider one
 /// built by a downstream crate that extends [`ENGINES`]).
 pub fn find_in<'a>(entries: &'a [EngineEntry], spec: &str) -> Result<(Spec, &'a EngineEntry), String> {
