@@ -416,7 +416,7 @@ random/simple movers.) Inside `search` (vs the E4 reference, below):
 uniform 53.0%, hand-set 69.8%, fitted 73.2% → `prior=fitted` became the
 default of E4 and E5. The fit is weakest on `search` movers (2.61 vs 2.28
 for hand+T/ε): refit on stronger-engine games as the population changes.
-That refit is the next section; E5's default is now `prior=adapt`.
+That refit is the next section; E4's and E5's defaults are now `prior=adapt`.
 
 ## Opponent model v2 (`examples/prior_lab.rs`): refit, rich features, online mixture
 
@@ -576,20 +576,27 @@ score.
 | E5 | head-to-head vs old E5 (7006) | 50% | 64.0 ± 5.9% (+100) | +14.0 ± 5.9 |
 | **E5** | **pooled D** | | | **+14.1 ± 3.9** → **default changed to `adapt`** |
 | E4 | E5 (7001) | 21.5 ± 5.8% (−225) | 44.8 ± 5.6% (−37) | +23.3 ± 8.1 |
-| E4 | E6 (7002) | 22.8 ± 5.4% | pending | |
-| E4 | network (7004) | 24.0 ± 5.4% | pending | |
-| E4 | head-to-head vs old E4 (7005) | 50% | pending | |
+| E4 | E6 (7002) | 22.8 ± 5.4% (−212) | 41.5 ± 6.3% (−60) | +18.8 ± 8.3 |
+| E4 | network (7004) | 24.0 ± 5.4% (−200) | 66.5 ± 4.0% (+119) | +42.5 ± 6.7 |
+| E4 | head-to-head vs old E4 (7005) | 50% | 56.0 ± 4.9% (+42) | +6.0 ± 4.9 |
+| **E4** | **pooled D** | | | **+22.6 ± 3.6** → **default changed to `adapt`** |
 | E6 | E4 (7002) | 77.2 ± 5.4% | pending | |
 | E6 | E5 (7003) | 53.8 ± 6.9% | pending | |
 | E6 | network (7004) | 32.5 ± 6.4% | pending | |
 | E6 | head-to-head vs old E6 (7007) | 50% | pending | |
 
-**E5 passes:** every one of its four comparisons is significantly better
-on its own. Its default is now `prior=adapt`.
+**E5 and E4 pass.** Each of their four comparisons is significantly
+better on its own. Their defaults are now `prior=adapt`.
 
-Interim status, 2026-12-10 15:30 UTC:
-- the E4 and E6 matches are still running;
-- E4 and E6 keep `prior=fitted` until they pass.
+The network's gains against the old engines largely disappear:
+- vs E4 it scored 76.0%, and scores 33.5% against E4 `adapt`;
+- vs E5 it scored 61.5%, and scores 41.5% against E5 `adapt`.
+
+PPO against E4/E5 learned to exploit their old opponent model, most
+likely by hiding attacks the `fitted` belief did not expect.
+
+Interim status, 2026-12-10 15:50 UTC: the E6 matches are still running.
+E6 keeps `prior=fitted` until it passes.
 
 Anticheat (`fow-arena anticheat <spec> --pairs 100 --seed 777`), all PASS:
 - `search:prior=adapt`: 84 of 100 pairs diverged, 1 215 decisions compared
