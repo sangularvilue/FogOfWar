@@ -37,8 +37,8 @@ use fow_engine::{engine_config, Agent, AgentInfo, EngineConfig, Limits};
 use fow_search::{SearchConfig as AbConfig, Searcher};
 
 use crate::common::{
-    win_prob, KC_PROB, argmax, decision_seed, king_capture_probs, make_policy, one_hot, sample_worlds, status_str,
-    total_weight, visible_king_capture, PriorChoice, Tracker, World,
+    argmax, decision_seed, king_capture_probs, make_policy, one_hot, sample_worlds, status_str,
+    total_weight, visible_king_capture, win_prob, PriorChoice, Tracker, World, KC_PROB,
 };
 
 engine_config! {
@@ -63,7 +63,6 @@ engine_config! {
 
 /// Worlds per batch when a node / time budget is set.
 const BATCH: usize = 8;
-
 
 /// Details of the last decision (diagnostics, tests, analysis tools).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -204,9 +203,7 @@ impl SearchAgent {
         let states = self.tracker.belief().states();
         let kc = king_capture_probs(states, &kc_worlds, &moves, us);
 
-        let deadline = limits
-            .time_ms
-            .map(|ms| t0 + Duration::from_millis(ms));
+        let deadline = limits.time_ms.map(|ms| t0 + Duration::from_millis(ms));
         let out = search_worlds(
             &mut self.searchers,
             states,
@@ -388,7 +385,8 @@ fn run_batch(
             .collect();
     }
     let next = AtomicUsize::new(0);
-    let slots: Vec<Mutex<Option<WorldResult>>> = (0..chunk.len()).map(|_| Mutex::new(None)).collect();
+    let slots: Vec<Mutex<Option<WorldResult>>> =
+        (0..chunk.len()).map(|_| Mutex::new(None)).collect();
     std::thread::scope(|sc| {
         for s in searchers.iter_mut().take(workers) {
             let (next, slots) = (&next, &slots);

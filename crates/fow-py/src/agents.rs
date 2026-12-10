@@ -7,9 +7,8 @@
 //! into an agent (used by `Engine` and by `generate_games`). It, and the
 //! engine lists (`engine_names`, `engine_help`, `engine_info` — used e.g. by
 //! the GUI `fogchess.play` to fill its opponent menu), all read the one
-//! registry returned by [`registry`]: **to make new engines (E4/E5)
-//! available to Python, return the wider registry there**
-//! (`fow_agents::engines()`); nothing else needs to change.
+//! registry returned by [`registry`], which is the full registry of
+//! `fow_agents` (E0–E3 heuristics, E4 `bayes`, E5 `search`).
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -29,7 +28,7 @@ use crate::util::{color_arg, color_name};
 /// Cheating oracles in it are never built (`make_agent_in` refuses them)
 /// and never listed.
 pub fn registry() -> &'static [EngineEntry] {
-    fow_engine::ENGINES
+    fow_agents::engines()
 }
 
 /// Builds an honest agent from a spec (`"guardian"`, `"greedy:temp=0.3"`).

@@ -17,6 +17,21 @@ for training neural networks against it.
 See [DESIGN.md](DESIGN.md) for the rules, contracts, roadmap and lessons from
 prior work (the Obscuro paper and the obscuro-chess JS engine).
 
+## Current strength (colour-balanced matches, 95% CIs)
+
+| Matchup | Score |
+|---|---|
+| E3 guardian vs E1 greedy | 59–61% (+75 Elo) |
+| E4 bayes vs guardian / greedy | 99–100% |
+| E5 search vs guardian / greedy / random | 100% |
+| E5 search vs E4 bayes | 73.2 ± 5.5% (+175 Elo) |
+| oracle-search (CHEATS: sees the true board) vs E5 search | 99.5% |
+
+E5 leaves its king capturable on ~0–0.5% of moves (guardian ~4%). Its main
+remaining loss channel is belief quality (the true position drops out of a
+capped belief); see [crates/fow-agents/README.md](crates/fow-agents/README.md)
+for every sweep (depth, worlds, prior, belief size) and the loss diagnosis.
+
 ## Layout
 
 | Crate / dir | What |

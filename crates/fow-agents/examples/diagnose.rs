@@ -86,7 +86,11 @@ impl Acc {
 
 fn play(spec: &str, opp: &str, g: usize, seed: u64) -> Acc {
     let s = mix_seed(seed, g as u64);
-    let me = if g % 2 == 0 { Color::White } else { Color::Black };
+    let me = if g.is_multiple_of(2) {
+        Color::White
+    } else {
+        Color::Black
+    };
     let cfg = SearchConfig::parse(spec).expect("search spec");
     let mut agent = SearchAgent::new(cfg);
     let mut other: Box<dyn Agent> = make_agent(opp).expect("opponent spec");
@@ -138,7 +142,7 @@ fn play(spec: &str, opp: &str, g: usize, seed: u64) -> Acc {
                     .moves
                     .binary_search(&m)
                     .ok()
-                    .map(|i| d.kc[i])
+                    .and_then(|i| d.kc.get(i).copied())
                     .unwrap_or(0.0);
                 acc.chosen_kc_sum += chosen_kc;
                 if !contained {
@@ -198,7 +202,10 @@ fn main() {
         }
         i += 2;
     }
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
     let accs: Vec<Acc> = pool.install(|| {
         (0..games)
             .into_par_iter()

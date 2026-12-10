@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo run --release -p fow-agents --example fit_prior -- \
-//!     [--scale X] [--seed S] [--belief-games N] [--out runs/fit_prior.json]
+//!     [--reg X] [--seed S] [--belief-games N] [--out runs/fow_agents/fit_prior.json]
 //! ```
 //!
 //! 1. **Data.** Plays engine-vs-engine games through the referee (a mix of
@@ -86,7 +86,12 @@ const MOVERS: [&str; 4] = ["guardian", "greedy", "search", "random"];
 
 /// Plays one game and returns (position, legal moves, chosen index, mover
 /// label index) for every decision.
-fn play(white: &str, black: &str, seed: u64, max_plies: u32) -> Vec<(Position, Vec<Move>, usize, usize)> {
+fn play(
+    white: &str,
+    black: &str,
+    seed: u64,
+    max_plies: u32,
+) -> Vec<(Position, Vec<Move>, usize, usize)> {
     let specs = [white, black];
     let mut agents = [make_agent(white).unwrap(), make_agent(black).unwrap()];
     let mut game = Game::new().with_max_plies(max_plies);
@@ -168,7 +173,11 @@ fn logit(p: f64) -> f64 {
 /// Weights, temperature and ε of a parameter vector.
 fn unpack(model: Model, th: &[f64]) -> ([f64; NF], f64, f64) {
     match model {
-        Model::HandTemp => (FeatureWeights::default().to_array(), th[0].exp(), sigmoid(th[1])),
+        Model::HandTemp => (
+            FeatureWeights::default().to_array(),
+            th[0].exp(),
+            sigmoid(th[1]),
+        ),
         Model::Full => {
             let mut w = [0.0; NF];
             w.copy_from_slice(&th[..NF]);
@@ -479,7 +488,8 @@ fn belief_check(priors: &[(&str, PriorConfig)], games: usize, seed: u64) -> Vec<
                         bl.update(&obs);
                     }
                     let truth = game.position();
-                    let lps: Vec<Option<f64>> = bs.iter().map(|bl| beval::log_prob(bl, truth)).collect();
+                    let lps: Vec<Option<f64>> =
+                        bs.iter().map(|bl| beval::log_prob(bl, truth)).collect();
                     acc.samples += 1;
                     if bs.iter().all(|bl| bl.is_exact()) {
                         acc.exact += 1;
@@ -531,7 +541,9 @@ fn belief_check(priors: &[(&str, PriorConfig)], games: usize, seed: u64) -> Vec<
     for k in 0..np {
         let diffs = &per_game_diff[k];
         let m = diffs.iter().sum::<f64>() / diffs.len().max(1) as f64;
-        let sd = (diffs.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (diffs.len().max(2) - 1) as f64).sqrt();
+        let sd = (diffs.iter().map(|x| (x - m).powi(2)).sum::<f64>()
+            / (diffs.len().max(2) - 1) as f64)
+            .sqrt();
         lines.push(format!(
             "  {:<10} {:>14.3} {:>+14.3} ± {:<6.3} {:>9.2}% {:>10.0}",
             priors[k].0,
@@ -550,7 +562,7 @@ fn main() {
     let mut seed = 2026u64;
     let mut reg = 1e-3;
     let mut belief_games = 80usize;
-    let mut out = Some("runs/fit_prior.json".to_string());
+    let mut out = Some("runs/fow_agents/fit_prior.json".to_string());
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -567,8 +579,12 @@ fn main() {
     eprintln!("generating games...");
     let data = generate(seed);
     let ngames = data.decs.iter().map(|d| d.game).max().unwrap_or(0) + 1;
-    let train: Vec<usize> = (0..data.decs.len()).filter(|&i| !data.decs[i].game.is_multiple_of(5)).collect();
-    let test: Vec<usize> = (0..data.decs.len()).filter(|&i| data.decs[i].game.is_multiple_of(5)).collect();
+    let train: Vec<usize> = (0..data.decs.len())
+        .filter(|&i| !data.decs[i].game.is_multiple_of(5))
+        .collect();
+    let test: Vec<usize> = (0..data.decs.len())
+        .filter(|&i| data.decs[i].game.is_multiple_of(5))
+        .collect();
     println!(
         "data: {ngames} games, {} decisions ({} train / {} test), mean {:.1} legal moves; {:.1} s",
         data.decs.len(),
@@ -580,7 +596,14 @@ fn main() {
 
     let hand = PriorConfig::default();
     eprintln!("fitting hand-set weights + T, eps ...");
-    let (th_t, _) = lbfgs(Model::HandTemp, vec![0.0, logit(0.04)], &data, &train, reg, 200);
+    let (th_t, _) = lbfgs(
+        Model::HandTemp,
+        vec![0.0, logit(0.04)],
+        &data,
+        &train,
+        reg,
+        200,
+    );
     let (_, t_fit, eps_t) = unpack(Model::HandTemp, &th_t);
     let hand_t = PriorConfig {
         temperature: t_fit,
@@ -604,7 +627,10 @@ fn main() {
     println!("  {:<16} {:>9} {:>9}", "feature", "hand-set", "fitted");
     let hw = FeatureWeights::default().to_array();
     for k in 0..NF {
-        println!("  {:<16} {:>9.3} {:>9.3}", FEATURE_NAMES[k], hw[k], w_fit[k]);
+        println!(
+            "  {:<16} {:>9.3} {:>9.3}",
+            FEATURE_NAMES[k], hw[k], w_fit[k]
+        );
     }
 
     let models: Vec<(&str, Option<PriorConfig>)> = vec![
@@ -634,7 +660,11 @@ fn main() {
     }
     println!();
     for (mi, mname) in MOVERS.iter().enumerate() {
-        let sel: Vec<usize> = test.iter().copied().filter(|&i| data.decs[i].mover == mi).collect();
+        let sel: Vec<usize> = test
+            .iter()
+            .copied()
+            .filter(|&i| data.decs[i].mover == mi)
+            .collect();
         if sel.is_empty() {
             continue;
         }
@@ -652,7 +682,11 @@ fn main() {
     println!("\n// ---- paste into crates/fow-agents/src/presets.rs ----");
     println!(
         "pub const FITTED_WEIGHTS: [f64; fow_belief::NUM_FEATURES] = [{}];",
-        w_fit.iter().map(|w| format!("{w:.4}")).collect::<Vec<_>>().join(", ")
+        w_fit
+            .iter()
+            .map(|w| format!("{w:.4}"))
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     println!("pub const FITTED_EPSILON: f64 = {eps_fit:.5};");
 

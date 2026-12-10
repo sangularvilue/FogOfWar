@@ -398,6 +398,25 @@ mod tests {
     }
 
     #[test]
+    fn belief_agents_from_the_full_registry() {
+        // E4/E5 (fow-agents registry) play through the arena; results do
+        // not depend on the number of game threads.
+        let specs = vec![
+            "search:worlds=4,depth=1,states=2000,kcworlds=8".to_string(),
+            "bayes:worlds=8,states=2000".to_string(),
+        ];
+        let jobs = pairing_jobs(0, 1, 4, 9, 0);
+        let r1 = run_jobs(&specs, &jobs, 1, 120, &Limits::NONE);
+        let r2 = run_jobs(&specs, &jobs, 2, 120, &Limits::NONE);
+        for (x, y) in r1.iter().zip(&r2) {
+            assert_eq!(x.moves, y.moves);
+            assert_eq!(x.outcome, y.outcome);
+        }
+        assert!(r1.iter().all(|r| r.side[0].observe_ns > 0 && r.side[1].observe_ns > 0));
+        assert!(make_player("oracle-search:depth=2").unwrap().is_cheating());
+    }
+
+    #[test]
     fn capturable_metric_counts_referee_truth() {
         // 1.f3 e5 2.g4?? Qh4: White's second move leaves the king capturable
         // and Black (oracle) exploits it.

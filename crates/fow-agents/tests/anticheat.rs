@@ -89,7 +89,7 @@ fn bayes_passes() {
 use std::sync::{Arc, Mutex};
 
 use fow_agents::search::SearchAgent;
-use fow_agents::{SearchConfig, PriorChoice};
+use fow_agents::{PriorChoice, SearchConfig};
 use fow_core::rng::Rng;
 use fow_core::{Color, Game, Move, Observation, Position};
 use fow_engine::anticheat::check_with;
@@ -128,17 +128,19 @@ impl Agent for LeakyWorld {
         let k = self.inner.config().worlds as f64;
         let mut true_p = vec![0.5; d.moves.len()];
         self.searcher.clear();
-        for (m, cp) in self.searcher.score_root_moves(&pos, self.inner.config().depth) {
+        for (m, cp) in self
+            .searcher
+            .score_root_moves(&pos, self.inner.config().depth)
+        {
             if let Ok(i) = d.moves.binary_search(&m) {
                 true_p[i] = score_to_win_prob(cp);
             }
         }
-        let q: Vec<f64> = d
-            .q
-            .iter()
-            .zip(&true_p)
-            .map(|(a, b)| (a * k + b) / (k + 1.0))
-            .collect();
+        let q: Vec<f64> =
+            d.q.iter()
+                .zip(&true_p)
+                .map(|(a, b)| (a * k + b) / (k + 1.0))
+                .collect();
         fow_agents::common::make_policy(&d.moves, &q, 0.0, 0.0)
     }
     fn rng(&mut self) -> &mut Rng {
@@ -168,7 +170,12 @@ fn leaking_one_true_world_is_caught() {
     let mut hook = |b: Branch, g: &Game| {
         *truths[b as usize].lock().unwrap() = Some(g.position().clone());
     };
-    let r = check_with("leaky-world", &mut make, &cfg(40, 3, "greedy:temp=1"), &mut hook);
+    let r = check_with(
+        "leaky-world",
+        &mut make,
+        &cfg(40, 3, "greedy:temp=1"),
+        &mut hook,
+    );
     println!("{}", r.summary());
     assert!(!r.passed(), "{}", r.summary());
     assert!(r.mismatches > 0, "{}", r.summary());

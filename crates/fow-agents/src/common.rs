@@ -415,7 +415,11 @@ mod tests {
 
     #[test]
     fn prior_choice_round_trip() {
-        for p in [PriorChoice::Uniform, PriorChoice::Softmax, PriorChoice::Fitted] {
+        for p in [
+            PriorChoice::Uniform,
+            PriorChoice::Softmax,
+            PriorChoice::Fitted,
+        ] {
             assert_eq!(p.to_string().parse::<PriorChoice>().unwrap(), p);
         }
         assert!("nope".parse::<PriorChoice>().is_err());

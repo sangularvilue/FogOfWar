@@ -84,7 +84,10 @@ impl Oracle for OracleSearch {
             self.info = Some(AgentInfo {
                 value: Some(p[best] as f32),
                 belief_size: None,
-                notes: format!("best {} p={:.3} depth={depth} nodes={nodes} [CHEATS]", moves[best], p[best]),
+                notes: format!(
+                    "best {} p={:.3} depth={depth} nodes={nodes} [CHEATS]",
+                    moves[best], p[best]
+                ),
             });
             make_policy(&moves, &p, self.cfg.temp, self.cfg.mix)
         };

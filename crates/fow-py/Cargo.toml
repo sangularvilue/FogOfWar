@@ -23,6 +23,7 @@ fow-belief = { path = "../fow-belief" }
 fow-core = { path = "../fow-core" }
 fow-data = { path = "../fow-data" }
 fow-engine = { path = "../fow-engine" }
+fow-agents = { path = "../fow-agents" }
 numpy = "0.30.0"
 # abi3-py39: one wheel per platform works on CPython >= 3.9 (incl. macOS arm64).
 pyo3 = { version = "0.30.1", features = ["abi3-py39"] }

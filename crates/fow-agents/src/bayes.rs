@@ -33,8 +33,8 @@ use fow_search::{SearchConfig as AbConfig, Searcher};
 use std::time::Instant;
 
 use crate::common::{
-    win_prob, argmax, decision_seed, king_capturable, make_policy, one_hot, sample_worlds, status_str,
-    total_weight, visible_king_capture, PriorChoice, Tracker,
+    argmax, decision_seed, king_capturable, make_policy, one_hot, sample_worlds, status_str,
+    total_weight, visible_king_capture, win_prob, PriorChoice, Tracker,
 };
 
 engine_config! {
@@ -130,7 +130,10 @@ impl BayesAgent {
             self.info = Some(AgentInfo {
                 value: king_capture.map(|_| 1.0),
                 belief_size: Some(belief_len),
-                notes: format!("forced {m} belief={belief_len} belief_ms={:.2}", belief_secs * 1e3),
+                notes: format!(
+                    "forced {m} belief={belief_len} belief_ms={:.2}",
+                    belief_secs * 1e3
+                ),
             });
             self.last = Some(BayesDecision {
                 moves: moves.clone(),
@@ -144,7 +147,11 @@ impl BayesAgent {
             let p = 1.0 / moves.len() as f32;
             return moves.iter().map(|&m| (m, p)).collect();
         }
-        let worlds = sample_worlds(belief, self.cfg.worlds, decision_seed(self.seed, obs.ply, 3));
+        let worlds = sample_worlds(
+            belief,
+            self.cfg.worlds,
+            decision_seed(self.seed, obs.ply, 3),
+        );
         let tw = total_weight(&worlds).max(1e-300);
         let states = belief.states();
 
@@ -222,7 +229,11 @@ impl BayesAgent {
             kc[j] /= tw;
             ig[j] /= tw;
         }
-        let (wv, wk, wi) = (self.cfg.value as f64, self.cfg.kc as f64, self.cfg.info as f64);
+        let (wv, wk, wi) = (
+            self.cfg.value as f64,
+            self.cfg.kc as f64,
+            self.cfg.info as f64,
+        );
         let score: Vec<f64> = (0..n)
             .map(|j| wv * value[j] - wk * kc[j] + wi * ig[j])
             .collect();
