@@ -11,7 +11,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use fow_core::{Color, NUM_ACTIONS};
 use fow_engine::Limits;
-use fow_rl::{EpisodeRecord, LearnerColor, OpponentKind, VecEnv, VecEnvConfig};
+use fow_rl::{EpisodeRecord, InputKind, LearnerColor, ObsEncoding, OpponentKind, RawBatch, VecEnv, VecEnvConfig};
 use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1};
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -29,7 +29,7 @@ fn build(spec: &str) -> Result<Box<dyn fow_engine::Agent>, String> {
 /// `{str: weight}`.
 fn opponents_arg(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(String, f64)>> {
     if let Ok(s) = obj.cast::<PyString>() {
-        return Ok(vec![(s.to_str()?.to_string(), 1.0)]);
+        return Ok(vec![(s.extract::<String>()?, 1.0)]);
     }
     if let Ok(d) = obj.cast::<PyDict>() {
         let mut v = Vec::new();
@@ -101,11 +101,41 @@ fn episodes_dict<'py>(py: Python<'py>, ep: &[EpisodeRecord]) -> PyResult<Bound<'
     Ok(d)
 }
 
+/// `{"offsets", "observer", "side_to_move", "ply", "visible", "own",
+/// "enemy_visible", "own_castling", "castle_legal", "ep_square",
+/// "last_own_move", "outcome"}` NumPy arrays of a raw batch.
+fn raw_dict(py: Python<'_>, b: RawBatch) -> PyResult<Bound<'_, PyDict>> {
+    let k = b.len();
+    let d = PyDict::new(py);
+    d.set_item("offsets", arr(py, b.offsets))?;
+    d.set_item("observer", arr(py, b.observer))?;
+    d.set_item("side_to_move", arr(py, b.side_to_move))?;
+    d.set_item("ply", arr(py, b.ply))?;
+    d.set_item("visible", arr(py, b.visible))?;
+    d.set_item("own", arr(py, b.own).reshape([k, 6])?)?;
+    d.set_item("enemy_visible", arr(py, b.enemy_visible).reshape([k, 6])?)?;
+    d.set_item("own_castling", arr(py, b.own_castling).reshape([k, 2])?)?;
+    d.set_item("castle_legal", arr(py, b.castle_legal).reshape([k, 2])?)?;
+    d.set_item("ep_square", arr(py, b.ep_square))?;
+    d.set_item("last_own_move", arr(py, b.last_own_move).reshape([k, 3])?)?;
+    d.set_item("outcome", arr(py, b.outcome))?;
+    Ok(d)
+}
+
+fn encoding_arg(encoding: &str, features: fow_data::FeatureConfig) -> PyResult<ObsEncoding> {
+    match encoding {
+        "planes" | "features" => Ok(ObsEncoding::Planes(features)),
+        "raw" => Ok(ObsEncoding::Raw),
+        o => Err(PyValueError::new_err(format!("encoding must be \"planes\" or \"raw\", got {o:?}"))),
+    }
+}
+
 /// Everything `results()` returns, gathered without the GIL.
 struct Results {
     n: usize,
     c: usize,
     planes: Vec<u8>,
+    raw: Option<RawBatch>,
     masks: Vec<bool>,
     reward: Vec<f32>,
     terminated: Vec<bool>,
@@ -119,14 +149,19 @@ struct Results {
 fn gather(env: &mut VecEnv) -> Result<Results, String> {
     let n = env.num_envs();
     let c = env.num_planes();
-    let mut planes = vec![0u8; n * c * 64];
+    let mut planes = vec![0u8; n * env.tensor_bytes()];
     let mut masks = vec![false; n * NUM_ACTIONS];
-    env.write_learner_obs(&mut planes, &mut masks)?;
+    env.write_learner_inputs(&mut planes, &mut masks)?;
+    let raw = match env.input_kind() {
+        InputKind::Raw => Some(env.learner_raw()?),
+        InputKind::Tensor { .. } => None,
+    };
     let (reward, terminated, truncated, episodes) = env.results();
     Ok(Results {
         n,
         c,
         planes,
+        raw,
         masks,
         reward,
         terminated,
@@ -140,7 +175,10 @@ fn gather(env: &mut VecEnv) -> Result<Results, String> {
 
 fn results_dict(py: Python<'_>, r: Results) -> PyResult<Bound<'_, PyDict>> {
     let d = PyDict::new(py);
-    d.set_item("planes", arr(py, r.planes).reshape([r.n, r.c, 8, 8])?)?;
+    match r.raw {
+        Some(b) => d.set_item("raw", raw_dict(py, b)?)?,
+        None => d.set_item("planes", arr(py, r.planes).reshape([r.n, r.c, 8, 8])?)?,
+    }
     d.set_item("action_mask", arr(py, r.masks).reshape([r.n, NUM_ACTIONS])?)?;
     d.set_item("reward", arr(py, r.reward))?;
     d.set_item("terminated", arr(py, r.terminated))?;
@@ -154,8 +192,9 @@ fn results_dict(py: Python<'_>, r: Results) -> PyResult<Bound<'_, PyDict>> {
 
 /// `VecEnv(num_envs, opponents, seed=0, threads=1, max_plies=300,
 /// learner_color="alternate", features_version=None, belief_states=None,
-/// nodes=None, depth=None)`: N learner-vs-opponent games stepped in
-/// parallel (Rust, `fow-rl`; the GIL is released while stepping).
+/// nodes=None, depth=None, encoding="planes")`: N learner-vs-opponent games
+/// stepped in parallel (Rust, `fow-rl`; the GIL is released while
+/// stepping).
 ///
 /// * `opponents`: the weighted mix every new episode draws its opponent
 ///   from — a str, a list of str / `(str, weight)` pairs or a dict
@@ -169,8 +208,12 @@ fn results_dict(py: Python<'_>, r: Results) -> PyResult<Bound<'_, PyDict>> {
 /// * `threads`: size of the env's private rayon pool (0 = all cores);
 ///   results never depend on it. `seed`: episode k of env i is a pure
 ///   function of (seed, i, k, mix, actions).
-/// * `features_version` / `belief_states`: the `FeatureEncoder` planes of
-///   both seats (default v2 with `DEFAULT_BELIEF_STATES`).
+/// * `encoding`: each seat's input, from an encoder fed only that seat's
+///   observations: `"planes"` (default) — `FeatureEncoder` planes,
+///   `features_version` / `belief_states` (default v2 with
+///   `DEFAULT_BELIEF_STATES`); or `"raw"` — the seat's new `Observation`s
+///   since its previous decision (the one right after its own move
+///   included) as a struct of arrays, for sequence models (see below).
 /// * `nodes` / `depth`: limits for engine opponents.
 ///
 /// Protocol: `reset()`, `step(actions)` and `step_external(env, actions)`
@@ -195,6 +238,17 @@ fn results_dict(py: Python<'_>, r: Results) -> PyResult<Bound<'_, PyDict>> {
 /// `opponent`, `result`, `reason`, `plies`, `learner_moves`). Finished
 /// envs restart automatically: after `terminated`/`truncated`, `planes`
 /// is the first decision of the next episode.
+///
+/// With `encoding="raw"` the dicts hold `raw` instead of `planes`: a dict
+/// of arrays over K observations, row r (env r, or request r) being
+/// `offsets[r]:offsets[r+1]` (int64 (rows+1,)), oldest first: `observer`,
+/// `side_to_move` uint8, `ply` uint64, `visible` uint64, `own` /
+/// `enemy_visible` uint64 (K, 6) (P, N, B, R, Q, K bitboards, absolute
+/// squares a1 = bit 0), `own_castling` / `castle_legal` uint8 (K, 2)
+/// (kingside, queenside), `ep_square` uint8 (255 = none), `last_own_move`
+/// uint8 (K, 3) (from, to, promotion piece 1–4 = N, B, R, Q; 255 = none),
+/// `outcome` uint8 (0 = none, else the `reason` code). The final
+/// observation of an episode is not part of any decision's stream.
 #[pyclass(name = "VecEnv", module = "fogchess._fogchess", frozen)]
 pub struct PyVecEnv {
     inner: Mutex<VecEnv>,
@@ -239,7 +293,8 @@ impl PyVecEnv {
         features_version = None,
         belief_states = None,
         nodes = None,
-        depth = None
+        depth = None,
+        encoding = "planes"
     ))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
@@ -254,6 +309,7 @@ impl PyVecEnv {
         belief_states: Option<usize>,
         nodes: Option<u64>,
         depth: Option<u32>,
+        encoding: &str,
     ) -> PyResult<Self> {
         let cfg = VecEnvConfig {
             num_envs,
@@ -261,7 +317,7 @@ impl PyVecEnv {
             threads,
             max_plies,
             learner_color: learner_color_arg(learner_color)?,
-            features: feature_config(features_version, belief_states)?,
+            encoding: encoding_arg(encoding, feature_config(features_version, belief_states)?)?,
             limits: Limits {
                 nodes,
                 depth,
@@ -309,17 +365,21 @@ impl PyVecEnv {
                     return Ok(None);
                 }
                 let c = env.num_planes();
-                let mut planes = vec![0u8; ids.len() * c * 64];
+                let mut planes = vec![0u8; ids.len() * env.tensor_bytes()];
                 let mut masks = vec![false; ids.len() * NUM_ACTIONS];
-                env.write_external_obs(&ids, &mut planes, &mut masks)?;
+                env.write_external_inputs(&ids, &mut planes, &mut masks)?;
+                let raw = match env.input_kind() {
+                    InputKind::Raw => Some(env.external_raw(&ids)?),
+                    InputKind::Tensor { .. } => None,
+                };
                 let opp = env.opponents();
                 let colors = env.learner_colors();
                 let o: Vec<i64> = ids.iter().map(|&i| opp[i] as i64).collect();
                 let col: Vec<u8> = ids.iter().map(|&i| color_u8(!colors[i])).collect();
-                Ok(Some((ids, c, planes, masks, o, col)))
+                Ok::<_, String>(Some((ids, c, planes, raw, masks, o, col)))
             })
             .map_err(PyValueError::new_err)?;
-        let Some((ids, c, planes, masks, o, col)) = r else {
+        let Some((ids, c, planes, raw, masks, o, col)) = r else {
             return Ok(None);
         };
         let m = ids.len();
@@ -327,7 +387,10 @@ impl PyVecEnv {
         d.set_item("env", arr(py, ids.into_iter().map(|i| i as i64).collect()))?;
         d.set_item("opponent", arr(py, o))?;
         d.set_item("color", arr(py, col))?;
-        d.set_item("planes", arr(py, planes).reshape([m, c, 8, 8])?)?;
+        match raw {
+            Some(b) => d.set_item("raw", raw_dict(py, b)?)?,
+            None => d.set_item("planes", arr(py, planes).reshape([m, c, 8, 8])?)?,
+        }
         d.set_item("action_mask", arr(py, masks).reshape([m, NUM_ACTIONS])?)?;
         Ok(Some(d))
     }
@@ -422,7 +485,7 @@ impl PyVecEnv {
         self.lock().num_envs()
     }
 
-    /// Planes per seat (32 for v1, 41 for v2).
+    /// Planes per seat (32 for v1, 41 for v2; 0 with `encoding="raw"`).
     #[getter]
     fn num_planes(&self) -> usize {
         self.lock().num_planes()
@@ -444,16 +507,24 @@ impl PyVecEnv {
     }
 
     /// `{"version", "num_planes", "belief_states"}` of both seats' planes
-    /// (what a checkpoint records).
+    /// (what a checkpoint records); None with `encoding="raw"`.
     #[getter]
-    fn features<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    fn features<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         let env = self.lock();
-        let f = env.config().features;
+        let Some(f) = env.config().encoding.features() else {
+            return Ok(None);
+        };
         let d = PyDict::new(py);
         d.set_item("version", f.version)?;
         d.set_item("num_planes", f.num_planes())?;
         d.set_item("belief_states", f.belief_cap())?;
-        Ok(d)
+        Ok(Some(d))
+    }
+
+    /// `"planes:v2:belief_states=20000"`, `"planes:v1"` or `"raw"`.
+    #[getter]
+    fn encoding(&self) -> String {
+        self.lock().config().encoding.describe()
     }
 
     /// Per env: number of the current episode (int64 (N,)).
@@ -501,10 +572,10 @@ impl PyVecEnv {
     fn __repr__(&self) -> String {
         let env = self.lock();
         format!(
-            "VecEnv(num_envs={}, threads={}, features={}, mix={:?})",
+            "VecEnv(num_envs={}, threads={}, encoding={}, mix={:?})",
             env.num_envs(),
             env.threads(),
-            env.config().features.describe(),
+            env.config().encoding.describe(),
             env.mix()
                 .iter()
                 .map(|&(i, w)| (env.opponent_names()[i].clone(), w))

@@ -4,7 +4,7 @@
 
 use fow_core::NUM_ACTIONS;
 use fow_data::FeatureConfig;
-use fow_rl::{EpisodeRecord, LearnerColor, VecEnv, VecEnvConfig};
+use fow_rl::{EpisodeRecord, LearnerColor, ObsEncoding, RawBatch, VecEnv, VecEnvConfig};
 
 /// FNV-1a over bytes: a deterministic "policy" from what a seat sees.
 fn fnv(bytes: impl IntoIterator<Item = u8>, salt: u64) -> u64 {
@@ -55,16 +55,24 @@ fn config(n: usize, threads: usize) -> VecEnvConfig {
         threads,
         max_plies: 60,
         learner_color: LearnerColor::Alternate,
-        features: FeatureConfig::v2(1_500),
+        encoding: ObsEncoding::Planes(FeatureConfig::v2(1_500)),
         ..VecEnvConfig::default()
     }
+}
+
+/// A raw batch's rows as bytes (for traces).
+fn raw_rows(b: &RawBatch) -> Vec<Vec<u8>> {
+    (0..b.rows())
+        .map(|r| format!("{:?}", ((b.offsets[r]..b.offsets[r + 1]).map(|k| b.observation(k as usize)).collect::<Vec<_>>())).into_bytes())
+        .collect()
 }
 
 /// Drives `env` for `steps` learner steps; the learner and the external
 /// opponents play a hash of their own planes.
 fn run(env: &mut VecEnv, steps: usize) -> Vec<Trace> {
     let n = env.num_envs();
-    let c = env.num_planes() * 64;
+    let c = env.tensor_bytes();
+    let raw = c == 0;
     let mut traces: Vec<Trace> = (0..n).map(|_| Trace::default()).collect();
     for _ in 0..steps {
         loop {
@@ -74,25 +82,32 @@ fn run(env: &mut VecEnv, steps: usize) -> Vec<Trace> {
             }
             let mut p = vec![0u8; ids.len() * c];
             let mut m = vec![false; ids.len() * NUM_ACTIONS];
-            env.write_external_obs(&ids, &mut p, &mut m).unwrap();
+            env.write_external_inputs(&ids, &mut p, &mut m).unwrap();
+            let views: Vec<Vec<u8>> = if raw {
+                raw_rows(&env.external_raw(&ids).unwrap())
+            } else {
+                p.chunks(c.max(1)).map(|x| x.to_vec()).collect()
+            };
             let acts: Vec<usize> = (0..ids.len())
-                .map(|j| pick(&p[j * c..(j + 1) * c], &m[j * NUM_ACTIONS..(j + 1) * NUM_ACTIONS], 7))
+                .map(|j| pick(&views[j], &m[j * NUM_ACTIONS..(j + 1) * NUM_ACTIONS], 7))
                 .collect();
             for (j, &i) in ids.iter().enumerate() {
-                traces[i].external.extend_from_slice(&p[j * c..(j + 1) * c]);
+                traces[i].external.extend_from_slice(&views[j]);
             }
             env.step_external(&ids, &acts).unwrap();
         }
         let mut p = vec![0u8; n * c];
         let mut m = vec![false; n * NUM_ACTIONS];
-        env.write_learner_obs(&mut p, &mut m).unwrap();
+        env.write_learner_inputs(&mut p, &mut m).unwrap();
+        let rows = if raw { raw_rows(&env.learner_raw().unwrap()) } else { Vec::new() };
         let mut lab = vec![0u8; n * 64];
         let mut hid = vec![0u64; n];
         env.write_belief_targets(&mut lab, &mut hid).unwrap();
         let (r, te, tr, ep) = env.results();
         let mut acts = Vec::with_capacity(n);
         for i in 0..n {
-            let (pi, mi) = (&p[i * c..(i + 1) * c], &m[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS]);
+            let mi = &m[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS];
+            let pi: &[u8] = if raw { &rows[i] } else { &p[i * c..(i + 1) * c] };
             let t = &mut traces[i];
             t.planes.extend_from_slice(pi);
             t.masks.extend_from_slice(mi);
@@ -140,4 +155,19 @@ fn reset_reproduces_a_fresh_env() {
     let fresh = run(&mut VecEnv::new(VecEnvConfig { seed: 43, ..config(4, 1) }, &opponents()).unwrap(), 25);
     assert!(other == fresh, "reset(seed) differs from a fresh env with that seed");
     assert!(other != first);
+}
+
+#[test]
+fn raw_streams_are_deterministic_too() {
+    let raw = |n, t| VecEnvConfig {
+        encoding: ObsEncoding::Raw,
+        ..config(n, t)
+    };
+    let a = run(&mut VecEnv::new(raw(5, 1), &opponents()).unwrap(), 50);
+    let b = run(&mut VecEnv::new(raw(5, 2), &opponents()).unwrap(), 50);
+    assert!(a == b, "raw streams depend on the thread count");
+    let c = run(&mut VecEnv::new(raw(2, 2), &opponents()).unwrap(), 50);
+    assert!(a[..2] == c[..], "raw env streams depend on the other envs");
+    assert!(a.iter().any(|t| !t.external.is_empty()));
+    assert!(a.iter().any(|t| !t.episodes.is_empty()));
 }

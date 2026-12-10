@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! cargo run --release -p fow-rl --example throughput -- \
-//!     [--envs 64] [--seconds 10] [--threads 1,2] [--features 2] [--belief-states 20000] \
+//!     [--envs 64] [--seconds 10] [--threads 1,2] [--features 2|1|0 (0 = raw)] [--belief-states 20000] \
 //!     [--opponents random guardian bayes:states=30000 external]
 //! ```
 
@@ -14,7 +14,7 @@ use std::time::Instant;
 use fow_core::rng::Rng;
 use fow_core::NUM_ACTIONS;
 use fow_data::FeatureConfig;
-use fow_rl::{VecEnv, VecEnvConfig};
+use fow_rl::{ObsEncoding, VecEnv, VecEnvConfig};
 
 fn random_actions(masks: &[bool], rng: &mut Rng) -> Vec<usize> {
     masks
@@ -59,10 +59,14 @@ fn main() {
         }
         i += 2;
     }
-    let features = FeatureConfig::new(Some(version), Some(belief_states)).unwrap();
+    let encoding = if version == 0 {
+        ObsEncoding::Raw
+    } else {
+        ObsEncoding::Planes(FeatureConfig::new(Some(version), Some(belief_states)).unwrap())
+    };
     println!(
-        "| opponent | threads | envs | learner steps/s | plies/s | episodes/s | features {} |",
-        features.describe()
+        "| opponent | threads | envs | learner steps/s | plies/s | episodes/s | {} |",
+        encoding.describe()
     );
     println!("|---|---|---|---|---|---|---|");
     for opp in &opponents {
@@ -72,11 +76,11 @@ fn main() {
                 seed: 1,
                 threads: t,
                 max_plies: 300,
-                features,
+                encoding: encoding.clone(),
                 ..VecEnvConfig::default()
             };
             let mut env = VecEnv::new(cfg, &[(opp.clone(), 1.0)]).unwrap();
-            let c = env.num_planes() * 64;
+            let c = env.tensor_bytes();
             let mut rng = Rng::new(7);
             let mut planes = vec![0u8; envs * c];
             let mut masks = vec![false; envs * NUM_ACTIONS];
@@ -90,11 +94,14 @@ fn main() {
                     }
                     let mut p = vec![0u8; ids.len() * c];
                     let mut m = vec![false; ids.len() * NUM_ACTIONS];
-                    env.write_external_obs(&ids, &mut p, &mut m).unwrap();
+                    env.write_external_inputs(&ids, &mut p, &mut m).unwrap();
                     let a = random_actions(&m, &mut rng);
                     env.step_external(&ids, &a).unwrap();
                 }
-                env.write_learner_obs(&mut planes, &mut masks).unwrap();
+                env.write_learner_inputs(&mut planes, &mut masks).unwrap();
+                if c == 0 {
+                    std::hint::black_box(env.learner_raw().unwrap());
+                }
                 let a = random_actions(&masks, &mut rng);
                 env.step(&a).unwrap();
             }

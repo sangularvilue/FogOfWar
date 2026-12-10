@@ -6,15 +6,19 @@
 //! ```text
 //! env = VecEnv::new(cfg, &[("guardian", 1.0), ("external:self", 1.0)])
 //! loop {
-//!     while !env.pending_external().is_empty() {          // external opponents to move
-//!         env.write_external_obs(&ids, planes, masks);      // their OWN planes / masks
-//!         env.step_external(&ids, &actions)?;
+//!     while !env.pending_external().is_empty() {            // external opponents to move
+//!         env.write_external_inputs(&ids, tensors, masks);    // their OWN inputs / masks
+//!         env.step_external(&ids, &actions)?;                 //   (raw: env.external_raw(&ids))
 //!     }
-//!     env.write_learner_obs(planes, masks);                 // the learner's decision in every env
-//!     let (rewards, terminated, truncated, episodes) = env.results();
-//!     env.step(&learner_actions)?;                          // one action per env
+//!     env.write_learner_inputs(tensors, masks);               // the learner's decision in every env
+//!     let (rewards, terminated, truncated, episodes) = env.results();   //   (raw: env.learner_raw())
+//!     env.step(&learner_actions)?;                            // one action per env
 //! }
 //! ```
+//!
+//! The stepping logic is independent of the input format: it only feeds
+//! each seat's [`SeatEncoder`] (chosen by [`VecEnvConfig::encoding`]) and
+//! keeps each seat's latest observation for move decoding / masks.
 //!
 //! Engine opponents move inside [`VecEnv::step`]; finished episodes restart
 //! automatically (the planes after a `terminated` / `truncated` step belong
@@ -25,9 +29,10 @@ use fow_core::encode::{action_to_move, legal_action_mask, orient};
 use fow_core::rng::Rng;
 use fow_core::{Color, DrawReason, Game, Move, Observation, Outcome, NUM_ACTIONS};
 use fow_data::datagen::outcome_code;
-use fow_data::{FeatureConfig, FeatureEncoder};
 use fow_engine::{mix_seed, Agent, Limits};
 use rayon::prelude::*;
+
+use crate::encoder::{InputKind, ObsEncoding, RawBatch, SeatEncoder};
 
 /// Builds an engine from a registry spec (the Python bindings pass their
 /// own `build_agent`, so one function decides which engines exist).
@@ -134,8 +139,8 @@ pub struct VecEnvConfig {
     /// `truncated`. At least 2 (every episode then has a learner decision).
     pub max_plies: u32,
     pub learner_color: LearnerColor,
-    /// Feature set of both seats' planes.
-    pub features: FeatureConfig,
+    /// Input encoder of both seats (default: v2 feature planes).
+    pub encoding: ObsEncoding,
     /// Limits handed to engine opponents.
     pub limits: Limits,
 }
@@ -148,7 +153,7 @@ impl Default for VecEnvConfig {
             threads: 1,
             max_plies: 300,
             learner_color: LearnerColor::Alternate,
-            features: FeatureConfig::default(),
+            encoding: ObsEncoding::default(),
             limits: Limits::NONE,
         }
     }
@@ -219,9 +224,13 @@ struct Slot {
     /// `new_game` resets it).
     engine: Option<(usize, Box<dyn Agent>)>,
     /// The learner's encoder: fed the learner's observations only.
-    enc: FeatureEncoder,
-    /// External opponents: their own encoder (their observations only).
-    opp_enc: Option<FeatureEncoder>,
+    enc: Box<dyn SeatEncoder>,
+    /// The learner's latest observation (decoding, masks).
+    learner_last: Option<Observation>,
+    /// External opponents: their own encoder (their observations only)
+    /// and latest observation.
+    opp_enc: Option<Box<dyn SeatEncoder>>,
+    opp_last: Option<Observation>,
     learner_moves: u32,
     /// Results of the current learner step.
     reward: f32,
@@ -270,8 +279,10 @@ impl Slot {
             learner: Color::White,
             opponent: 0,
             engine: None,
-            enc: FeatureEncoder::with_config(Color::White, &cfg.features),
+            enc: cfg.encoding.build(Color::White),
+            learner_last: None,
             opp_enc: None,
+            opp_last: None,
             learner_moves: 0,
             reward: 0.0,
             terminated: false,
@@ -310,7 +321,10 @@ impl Slot {
         self.game = Game::new().with_max_plies(ctx.cfg.max_plies);
         self.learner_moves = 0;
         self.enc.reset(self.learner);
-        self.enc.observe(&self.game.observation(self.learner));
+        let lobs = self.game.observation(self.learner);
+        self.enc.observe(&lobs);
+        self.learner_last = Some(lobs);
+        self.opp_last = None;
         let oobs = self.game.observation(opp);
         match &ctx.table[self.opponent] {
             OpponentKind::Engine(spec) => {
@@ -322,11 +336,10 @@ impl Slot {
                 agent.observe(&oobs);
             }
             OpponentKind::External(_) => {
-                let e = self
-                    .opp_enc
-                    .get_or_insert_with(|| FeatureEncoder::with_config(opp, &ctx.cfg.features));
+                let e = self.opp_enc.get_or_insert_with(|| ctx.cfg.encoding.build(opp));
                 e.reset(opp);
                 e.observe(&oobs);
+                self.opp_last = Some(oobs);
             }
         }
         Ok(())
@@ -339,10 +352,13 @@ impl Slot {
             return;
         }
         let opp = !self.learner;
-        self.enc.observe(&self.game.observation(self.learner));
+        let lobs = self.game.observation(self.learner);
+        self.enc.observe(&lobs);
+        self.learner_last = Some(lobs);
         let oobs = self.game.observation(opp);
         if self.external(ctx) {
             self.opp_enc.as_mut().expect("external encoder").observe(&oobs);
+            self.opp_last = Some(oobs);
         } else {
             self.engine.as_mut().expect("engine opponent").1.observe(&oobs);
         }
@@ -402,6 +418,7 @@ impl Slot {
 
     fn learner_move(&mut self, ctx: &Ctx, m: Move) -> Result<(), String> {
         self.clear_results();
+        self.enc.decided();
         self.game.push(m).map_err(|e| format!("env {}: learner played {e}", self.index))?;
         self.learner_moves += 1;
         self.counters.learner_moves += 1;
@@ -410,6 +427,7 @@ impl Slot {
     }
 
     fn external_move(&mut self, ctx: &Ctx, m: Move) -> Result<(), String> {
+        self.opp_enc.as_mut().expect("external encoder").decided();
         self.game
             .push(m)
             .map_err(|e| format!("env {}: external opponent played {e}", self.index))?;
@@ -419,12 +437,24 @@ impl Slot {
     }
 
     fn learner_obs(&self) -> &Observation {
-        self.enc.current().expect("episode started")
+        self.learner_last.as_ref().expect("episode started")
     }
 
-    fn write_planes(enc: &FeatureEncoder, scratch: &mut Vec<f32>, planes: &mut [u8], mask: &mut [bool]) {
-        enc.write_planes_u8(scratch, planes);
-        legal_action_mask(enc.current().expect("episode started"), mask);
+    fn opp_obs(&self) -> Option<&Observation> {
+        self.opp_last.as_ref()
+    }
+
+    fn write_inputs(
+        enc: &dyn SeatEncoder,
+        obs: &Observation,
+        scratch: &mut Vec<f32>,
+        tensor: &mut [u8],
+        mask: &mut [bool],
+    ) {
+        if !tensor.is_empty() {
+            enc.write_tensor(scratch, tensor);
+        }
+        legal_action_mask(obs, mask);
     }
 }
 
@@ -460,7 +490,7 @@ impl VecEnv {
         if cfg.max_plies < 2 {
             return Err(format!("max_plies must be at least 2, got {}", cfg.max_plies));
         }
-        cfg.features.validate()?;
+        cfg.encoding.validate()?;
         let threads = if cfg.threads == 0 {
             std::thread::available_parallelism().map_or(1, |n| n.get())
         } else {
@@ -565,9 +595,22 @@ impl VecEnv {
         self.slots.len()
     }
 
-    /// Planes per seat (`features.num_planes()`).
+    /// What a decision's input is.
+    pub fn input_kind(&self) -> InputKind {
+        self.slots[0].enc.kind()
+    }
+
+    /// Bytes of a decision's tensor input (0 for raw streams).
+    pub fn tensor_bytes(&self) -> usize {
+        match self.input_kind() {
+            InputKind::Tensor { bytes } => bytes,
+            InputKind::Raw => 0,
+        }
+    }
+
+    /// Feature planes per seat (0 unless the encoding is feature planes).
     pub fn num_planes(&self) -> usize {
-        self.cfg.features.num_planes()
+        self.cfg.encoding.features().map_or(0, |f| f.num_planes())
     }
 
     pub fn threads(&self) -> usize {
@@ -669,42 +712,78 @@ impl VecEnv {
             if moves[i].is_some() {
                 return Err(format!("env {i} given twice"));
             }
-            let obs = s.opp_enc.as_ref().and_then(|e| e.current()).ok_or("no external encoder")?;
+            let obs = s.opp_obs().ok_or("no external observation")?;
             moves[i] = Some(decode(a, obs).map_err(|e| format!("env {i}: {e}"))?);
         }
         self.par_pass(moves, Slot::external_move)
     }
 
-    /// Learner planes `(N, C, 64)` as `round(255·v)` and legal masks
-    /// `(N, 4672)` of the current decisions (all envs must wait for the
-    /// learner).
-    pub fn write_learner_obs(&mut self, planes: &mut [u8], masks: &mut [bool]) -> Result<(), String> {
+    /// The learner's tensor inputs (`N × tensor_bytes()`, e.g. planes
+    /// `(N, C, 64)` as `round(255·v)`; empty for raw streams) and legal
+    /// masks `(N, 4672)` of the current decisions (all envs must wait for
+    /// the learner).
+    pub fn write_learner_inputs(&mut self, tensors: &mut [u8], masks: &mut [bool]) -> Result<(), String> {
         let n = self.slots.len();
-        let c = self.num_planes() * 64;
-        if planes.len() != n * c || masks.len() != n * NUM_ACTIONS {
-            return Err("write_learner_obs: wrong buffer sizes".into());
+        let c = self.tensor_bytes();
+        if tensors.len() != n * c || masks.len() != n * NUM_ACTIONS {
+            return Err("write_learner_inputs: wrong buffer sizes".into());
         }
         if !self.ready() {
             return Err("some envs wait for an external opponent".into());
         }
         let slots = &mut self.slots;
+        let mut chunks: Vec<&mut [u8]> = if c == 0 {
+            (0..n).map(|_| &mut [][..]).collect()
+        } else {
+            tensors.chunks_mut(c).collect()
+        };
         self.pool.install(|| {
             slots
                 .par_iter_mut()
-                .zip(planes.par_chunks_mut(c))
+                .zip(chunks.par_iter_mut())
                 .zip(masks.par_chunks_mut(NUM_ACTIONS))
-                .for_each(|((s, p), m)| Slot::write_planes(&s.enc, &mut s.scratch, p, m));
+                .for_each(|((s, p), m)| {
+                    let obs = s.learner_last.as_ref().expect("episode started");
+                    Slot::write_inputs(s.enc.as_ref(), obs, &mut s.scratch, p, m)
+                });
         });
         Ok(())
     }
 
-    /// Planes and masks of the external opponents of `envs` (each must wait
-    /// for its external opponent): computed by their own encoders from
-    /// their own observations.
-    pub fn write_external_obs(&mut self, envs: &[usize], planes: &mut [u8], masks: &mut [bool]) -> Result<(), String> {
-        let c = self.num_planes() * 64;
-        if planes.len() != envs.len() * c || masks.len() != envs.len() * NUM_ACTIONS {
-            return Err("write_external_obs: wrong buffer sizes".into());
+    /// Raw streams: the learner's new observations since its previous
+    /// decision, one row per env (all envs must wait for the learner).
+    pub fn learner_raw(&self) -> Result<RawBatch, String> {
+        if !self.ready() {
+            return Err("some envs wait for an external opponent".into());
+        }
+        let mut b = RawBatch::new();
+        for s in &self.slots {
+            b.push_row(s.enc.new_observations());
+        }
+        Ok(b)
+    }
+
+    /// Raw streams of the external opponents of `envs` (their own
+    /// observations since their previous decision).
+    pub fn external_raw(&self, envs: &[usize]) -> Result<RawBatch, String> {
+        let mut b = RawBatch::new();
+        for &i in envs {
+            let s = self.slots.get(i).ok_or_else(|| format!("no env {i}"))?;
+            if s.waiting() != Waiting::External {
+                return Err(format!("env {i} does not wait for an external opponent"));
+            }
+            b.push_row(s.opp_enc.as_ref().expect("external encoder").new_observations());
+        }
+        Ok(b)
+    }
+
+    /// Tensor inputs and masks of the external opponents of `envs` (each
+    /// must wait for its external opponent): computed by their own
+    /// encoders from their own observations.
+    pub fn write_external_inputs(&mut self, envs: &[usize], tensors: &mut [u8], masks: &mut [bool]) -> Result<(), String> {
+        let c = self.tensor_bytes();
+        if tensors.len() != envs.len() * c || masks.len() != envs.len() * NUM_ACTIONS {
+            return Err("write_external_inputs: wrong buffer sizes".into());
         }
         let mut want: Vec<Option<usize>> = vec![None; self.slots.len()];
         for (j, &i) in envs.iter().enumerate() {
@@ -712,21 +791,30 @@ impl VecEnv {
             if s.waiting() != Waiting::External {
                 return Err(format!("env {i} does not wait for an external opponent"));
             }
+            if want[i].is_some() {
+                return Err(format!("env {i} given twice"));
+            }
             want[i] = Some(j);
         }
-        let mut pc: Vec<Option<(&mut [u8], &mut [bool])>> = (0..self.slots.len()).map(|_| None).collect();
-        let mut chunks: Vec<_> = planes.chunks_mut(c).zip(masks.chunks_mut(NUM_ACTIONS)).map(Some).collect();
+        let mut tchunks: Vec<Option<&mut [u8]>> = if c == 0 {
+            (0..envs.len()).map(|_| Some(&mut [][..])).collect()
+        } else {
+            tensors.chunks_mut(c).map(Some).collect()
+        };
+        let mut mchunks: Vec<Option<&mut [bool]>> = masks.chunks_mut(NUM_ACTIONS).map(Some).collect();
+        let mut out: Vec<Option<(&mut [u8], &mut [bool])>> = (0..self.slots.len()).map(|_| None).collect();
         for (i, w) in want.iter().enumerate() {
-            if let Some(j) = w {
-                pc[i] = chunks[*j].take();
+            if let Some(j) = *w {
+                out[i] = Some((tchunks[j].take().expect("unique"), mchunks[j].take().expect("unique")));
             }
         }
         let slots = &mut self.slots;
         self.pool.install(|| {
-            slots.par_iter_mut().zip(pc.into_par_iter()).for_each(|(s, out)| {
-                if let Some((p, m)) = out {
-                    let enc = s.opp_enc.as_ref().expect("external encoder");
-                    Slot::write_planes(enc, &mut s.scratch, p, m);
+            slots.par_iter_mut().zip(out.into_par_iter()).for_each(|(s, o)| {
+                if let Some((p, m)) = o {
+                    let enc = s.opp_enc.as_deref().expect("external encoder");
+                    let obs = s.opp_last.as_ref().expect("external observation");
+                    Slot::write_inputs(enc, obs, &mut s.scratch, p, m);
                 }
             });
         });
@@ -808,7 +896,7 @@ impl VecEnv {
     pub fn external_observation(&self, i: usize) -> Option<&Observation> {
         let s = &self.slots[i];
         if self.table[s.opponent].is_external() {
-            s.opp_enc.as_ref().and_then(|e| e.current())
+            s.opp_obs()
         } else {
             None
         }
@@ -829,7 +917,7 @@ impl std::fmt::Debug for VecEnv {
         f.debug_struct("VecEnv")
             .field("num_envs", &self.slots.len())
             .field("threads", &self.threads())
-            .field("features", &self.cfg.features.describe())
+            .field("encoding", &self.cfg.encoding.describe())
             .field("opponents", &self.opponent_names())
             .field("mix", &self.mix)
             .finish()
@@ -839,6 +927,7 @@ impl std::fmt::Debug for VecEnv {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fow_data::FeatureConfig;
 
     fn opps(v: &[(&str, f64)]) -> Vec<(String, f64)> {
         v.iter().map(|(s, w)| (s.to_string(), *w)).collect()
@@ -850,16 +939,16 @@ mod tests {
             seed: 5,
             threads: 2,
             max_plies: 80,
-            features: FeatureConfig::v1(),
+            encoding: ObsEncoding::Planes(FeatureConfig::v1()),
             ..VecEnvConfig::default()
         }
     }
 
     fn first_legal(env: &mut VecEnv) -> Vec<usize> {
         let n = env.num_envs();
-        let mut p = vec![0u8; n * env.num_planes() * 64];
+        let mut p = vec![0u8; n * env.tensor_bytes()];
         let mut m = vec![false; n * NUM_ACTIONS];
-        env.write_learner_obs(&mut p, &mut m).unwrap();
+        env.write_learner_inputs(&mut p, &mut m).unwrap();
         m.chunks(NUM_ACTIONS).map(|c| c.iter().position(|&x| x).unwrap()).collect()
     }
 
@@ -906,7 +995,7 @@ mod tests {
                 assert_eq!(tr[x.env], x.reason == 6);
                 assert!(x.learner_moves >= 1);
                 // The next episode alternates the colour.
-                assert_eq!(e.learner_colors()[x.env] != x.learner_color, true);
+                assert_ne!(e.learner_colors()[x.env], x.learner_color);
                 assert_eq!(e.episodes()[x.env], x.episode + 1);
             }
             episodes += ep.len();
@@ -929,9 +1018,9 @@ mod tests {
         // Env 1: learner Black, the external opponent (White) moves first.
         assert_eq!(e.pending_external(), vec![1]);
         assert!(!e.ready());
-        let mut p = vec![0u8; e.num_planes() * 64];
+        let mut p = vec![0u8; e.tensor_bytes()];
         let mut m = vec![false; NUM_ACTIONS];
-        e.write_external_obs(&[1], &mut p, &mut m).unwrap();
+        e.write_external_inputs(&[1], &mut p, &mut m).unwrap();
         assert_eq!(m.iter().filter(|&&x| x).count(), 20);
         assert_eq!(e.external_observation(1).unwrap().observer, Color::White);
         assert!(e.step(&[0, 0]).is_err());
@@ -968,6 +1057,59 @@ mod tests {
                 assert_eq!(lab[i * 64 + o], want);
                 assert_eq!(hid[i] >> o & 1 == 1, obs.visible >> sq & 1 == 0);
             }
+        }
+    }
+
+    #[test]
+    fn raw_streams_hold_every_observation_since_the_last_decision() {
+        let c = VecEnvConfig {
+            encoding: ObsEncoding::Raw,
+            ..cfg(4)
+        };
+        let mut e = VecEnv::new(c, &opps(&[("greedy", 1.0), ("external:x", 1.0)])).unwrap();
+        assert_eq!(e.input_kind(), InputKind::Raw);
+        assert_eq!(e.tensor_bytes(), 0);
+        // Reference: every observation of each seat, rebuilt from the referee.
+        for _ in 0..60 {
+            loop {
+                let ids = e.pending_external();
+                if ids.is_empty() {
+                    break;
+                }
+                let raw = e.external_raw(&ids).unwrap();
+                assert_eq!(raw.rows(), ids.len());
+                for (r, &i) in ids.iter().enumerate() {
+                    let last = raw.observation(raw.offsets[r + 1] as usize - 1);
+                    assert_eq!(&last, e.external_observation(i).unwrap());
+                }
+                let mut m = vec![false; ids.len() * NUM_ACTIONS];
+                e.write_external_inputs(&ids, &mut [], &mut m).unwrap();
+                let a: Vec<usize> = m.chunks(NUM_ACTIONS).map(|c| c.iter().position(|&x| x).unwrap()).collect();
+                e.step_external(&ids, &a).unwrap();
+            }
+            let raw = e.learner_raw().unwrap();
+            assert_eq!(raw.rows(), 4);
+            for i in 0..4 {
+                let (s, t) = (raw.offsets[i] as usize, raw.offsets[i + 1] as usize);
+                let obs: Vec<Observation> = (s..t).map(|k| raw.observation(k)).collect();
+                let me = e.learner_colors()[i];
+                let g = e.referee(i);
+                // The last one is the current decision; all are the learner's.
+                assert_eq!(obs.last().unwrap(), &g.observation(me));
+                assert!(obs.iter().all(|o| o.observer == me && o.outcome.is_none()));
+                let start = g.ply() == 0 || (g.ply() == 1 && me == Color::Black);
+                if start {
+                    assert_eq!(obs[0].ply, 0);
+                    assert_eq!(obs.len() as u32, g.ply() + 1);
+                } else {
+                    // After the learner's own move, then the opponent's reply.
+                    assert_eq!(obs.len(), 2);
+                    assert!(obs[0].last_own_move.is_some() && obs[1].last_own_move.is_none());
+                    assert_eq!(obs[0].ply + 1, obs[1].ply);
+                }
+            }
+            let a = first_legal(&mut e);
+            e.step(&a).unwrap();
         }
     }
 }

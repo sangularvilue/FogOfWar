@@ -99,6 +99,7 @@ dependencies = [
  "fow-core",
  "fow-data",
  "fow-engine",
+ "fow-rl",
  "numpy",
  "pyo3",
 ]

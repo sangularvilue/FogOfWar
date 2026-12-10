@@ -12,7 +12,8 @@
 //! replays a move with the same observation effect as A's. At every
 //! decision of the tested seat its planes and legal-action mask must be
 //! bit-identical in A and B (its move, a hash of planes and mask, is then
-//! applied to both). As a power check, the belief targets (TRUE board
+//! applied to both). This is checked for the v1 and v2 feature planes and
+//! for the raw observation streams. As a power check, the belief targets (TRUE board
 //! labels, the env's only intended hidden-information output) must differ
 //! between A and B at some decisions.
 
@@ -23,7 +24,7 @@ use fow_core::rng::Rng;
 use fow_core::{Color, Game, Move, Observation, NUM_ACTIONS};
 use fow_data::FeatureConfig;
 use fow_engine::{mix_seed, Agent, Limits};
-use fow_rl::{LearnerColor, VecEnv, VecEnvConfig};
+use fow_rl::{LearnerColor, ObsEncoding, RawBatch, VecEnv, VecEnvConfig};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Seat {
@@ -55,13 +56,34 @@ fn equivalent_moves(g: &Game, target: &Observation, p: Color) -> Vec<Move> {
     v
 }
 
-/// The tested seat's planes and mask.
+/// Every array of a raw batch, as bytes.
+fn raw_bytes(b: &RawBatch) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    for x in b.offsets.iter().map(|&o| o as u64).chain(b.ply.iter().copied()).chain(b.visible.iter().copied())
+        .chain(b.own.iter().copied()).chain(b.enemy_visible.iter().copied())
+    {
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    for a in [&b.observer, &b.side_to_move, &b.own_castling, &b.castle_legal, &b.ep_square, &b.last_own_move, &b.outcome] {
+        v.extend_from_slice(a);
+    }
+    v
+}
+
+/// The tested seat's input (tensor, or raw stream bytes) and mask.
 fn seat_view(env: &mut VecEnv, seat: Seat) -> (Vec<u8>, Vec<bool>) {
-    let mut p = vec![0u8; env.num_planes() * 64];
+    let mut p = vec![0u8; env.tensor_bytes()];
     let mut m = vec![false; NUM_ACTIONS];
     match seat {
-        Seat::Learner => env.write_learner_obs(&mut p, &mut m).unwrap(),
-        Seat::External => env.write_external_obs(&[0], &mut p, &mut m).unwrap(),
+        Seat::Learner => env.write_learner_inputs(&mut p, &mut m).unwrap(),
+        Seat::External => env.write_external_inputs(&[0], &mut p, &mut m).unwrap(),
+    }
+    if env.tensor_bytes() == 0 {
+        p = match seat {
+            Seat::Learner => raw_bytes(&env.learner_raw().unwrap()),
+            Seat::External => raw_bytes(&env.external_raw(&[0]).unwrap()),
+        };
+        assert!(!p.is_empty());
     }
     (p, m)
 }
@@ -86,7 +108,7 @@ fn play(env: &mut VecEnv, m: Move) {
 
 /// `leak`: the deliberately cheating control — the learner's view also
 /// contains the belief targets (true-board labels).
-fn run_pair(features: FeatureConfig, seed: u64, index: usize, leak: bool, rep: &mut Report) {
+fn run_pair(encoding: &ObsEncoding, seed: u64, index: usize, leak: bool, rep: &mut Report) {
     let pseed = mix_seed(seed, index as u64);
     let seat = if index.is_multiple_of(2) { Seat::Learner } else { Seat::External };
     let learner = if (index / 2).is_multiple_of(2) { Color::White } else { Color::Black };
@@ -97,7 +119,7 @@ fn run_pair(features: FeatureConfig, seed: u64, index: usize, leak: bool, rep: &
         threads: 1,
         max_plies: 240,
         learner_color: if learner == Color::White { LearnerColor::White } else { LearnerColor::Black },
-        features,
+        encoding: encoding.clone(),
         ..VecEnvConfig::default()
     };
     let opps = vec![("external:harness".to_string(), 1.0)];
@@ -200,17 +222,17 @@ fn run_pair(features: FeatureConfig, seed: u64, index: usize, leak: bool, rep: &
     }
 }
 
-fn check(features: FeatureConfig, pairs: usize, leak: bool) -> Report {
+fn check(encoding: ObsEncoding, pairs: usize, leak: bool) -> Report {
     let mut rep = Report::default();
     for i in 0..pairs {
-        run_pair(features, 11, i, leak, &mut rep);
+        run_pair(&encoding, 11, i, leak, &mut rep);
     }
-    println!("{features:?}: {rep:?}");
+    println!("{encoding:?}: {rep:?}");
     rep
 }
 
-fn assert_isolated(features: FeatureConfig) {
-    let rep = check(features, 60, false);
+fn assert_isolated(encoding: ObsEncoding) {
+    let rep = check(encoding, 60, false);
     assert_eq!(rep.mismatches, 0, "{:#?}", rep.failures);
     assert!(rep.pairs_diverged >= 20, "{rep:?}");
     assert!(rep.decisions_diverged >= 50, "{rep:?}");
@@ -221,18 +243,23 @@ fn assert_isolated(features: FeatureConfig) {
 
 #[test]
 fn learner_and_external_planes_depend_only_on_own_observations_v1() {
-    assert_isolated(FeatureConfig::v1());
+    assert_isolated(ObsEncoding::Planes(FeatureConfig::v1()));
 }
 
 #[test]
 fn learner_and_external_planes_depend_only_on_own_observations_v2() {
     // Small belief cap for speed (the v2 planes are a pure function of the
     // stream for any cap; a small cap also exercises resampling).
-    assert_isolated(FeatureConfig::v2(1_500));
+    assert_isolated(ObsEncoding::Planes(FeatureConfig::v2(1_500)));
 }
 
 #[test]
 fn harness_catches_a_view_that_contains_the_labels() {
-    let rep = check(FeatureConfig::v1(), 60, true);
+    let rep = check(ObsEncoding::Planes(FeatureConfig::v1()), 60, true);
     assert!(rep.mismatches > 0, "leaking view not detected: {rep:?}");
+}
+
+#[test]
+fn raw_observation_streams_depend_only_on_own_observations() {
+    assert_isolated(ObsEncoding::Raw);
 }
