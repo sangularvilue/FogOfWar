@@ -101,3 +101,9 @@ section of [python/README.md](python/README.md).
 cargo run --release -p fow-core --example dump_games -- --games 1000 --seed 1 --out /tmp/d.jsonl
 python3 tools/reference/check_dump.py /tmp/d.jsonl
 ```
+
+Real games: `scripts/convert_chesscom_crawl.py` replays a crawl of chess.com
+Fog of War games through the referee (see [docs/HUMAN_GAMES.md](docs/HUMAN_GAMES.md)).
+On 3,154 games by top players (184,723 moves) every move resolved to exactly
+one legal move, and all 1,952 games that ended by king capture ended on the same
+move with the same result.
